@@ -1,196 +1,359 @@
 import matplotlib
-matplotlib.use('QtAgg')
+
+matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 import numpy as np
 
-SURFACE_BG = '#11151b'
-PANEL_BG = '#171b22'
-GRID_COLOR = '#4b5666'
-TEXT_COLOR = '#d8dee9'
-MUTED_TEXT = '#aab4c3'
-BEST_LINE = '#f6c177'
-AVG_LINE = '#8bd3dd'
-BAR_COLOR = '#c4a7e7'
-PIE_COLORS = ['#8bd3dd', '#f6c177', '#a6d189', '#eebebe', '#c4a7e7']
+SURFACE_BG = "#0d1117"
+PANEL_BG = "#151b23"
+GRID_COLOR = "#2a3441"
+TEXT_COLOR = "#e6edf3"
+MUTED_TEXT = "#8b949e"
+CHAMPION_COLOR = "#f6c177"
+MEAN_COLOR = "#58a6ff"
+BAND_COLOR = "#58a6ff"
+ACCENT_GREEN = "#7ee787"
+ACCENT_PURPLE = "#d2a8ff"
+ACCENT_CORAL = "#ffa198"
+ACCENT_TEAL = "#56d4dd"
+
+MODEL_PALETTE = [
+    "#58a6ff",
+    "#7ee787",
+    "#d2a8ff",
+    "#56d4dd",
+    "#ffa657",
+    "#ff7b72",
+    "#e3b341",
+]
+
+SHORT_MODEL_NAMES = {
+    "RandomForestClassifier": "RandomForest",
+    "GradientBoostingClassifier": "GradBoost",
+    "ExtraTreesClassifier": "ExtraTrees",
+    "LogisticRegression": "LogReg",
+    "KNeighborsClassifier": "KNN",
+    "SVC": "SVC",
+    "Failed/Timeout": "Failed",
+}
+
+
+def shorten_model_name(name: str) -> str:
+    return SHORT_MODEL_NAMES.get(name, name.replace("Classifier", ""))
 
 
 class MplCanvas(FigureCanvasQTAgg):
     """
-    A Matplotlib canvas integrated in a PySide6 widget.
-    Displays three plots:
-    1. Fitness Trend (Line)
-    2. Model Distribution (Pie)
-    3. Feature Selection Frequency (Bar)
+    Scientific EA Telemetry Canvas with three coordinated panels:
+    1. Top Wide: Convergence Trajectory (Champion, Population Mean, +/-1 SD Spread Band)
+    2. Bottom Left: Live Pareto Front (Selected Features vs. MCC across current population)
+    3. Bottom Right: Switchable Horizontal Bars (Model Survival | Top Features Consensus | Complexity)
     """
-    def __init__(self, parent=None, width=5, height=6, dpi=100):
+
+    def __init__(self, parent=None, width=9, height=7.5, dpi=100):
         self.fig = Figure(figsize=(width, height), dpi=dpi)
         self.fig.patch.set_facecolor(SURFACE_BG)
+        gs = self.fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.36, wspace=0.26, left=0.07, right=0.97, top=0.93, bottom=0.09)
 
-        self.ax_fitness = self.fig.add_subplot(2, 1, 1)
-        self.ax_model = self.fig.add_subplot(2, 2, 3)
-        self.ax_features = self.fig.add_subplot(2, 2, 4)
+        self.ax_fitness = self.fig.add_subplot(gs[0, :])
+        self.ax_pareto = self.fig.add_subplot(gs[1, 0])
+        self.ax_right = self.fig.add_subplot(gs[1, 1])
 
-        self._style_axis(
-            self.ax_fitness,
-            "Evolution Progress (MCC)",
-            xlabel="Generation",
-            ylabel="MCC",
-            grid=True
-        )
-        self._style_pie_axis()
-        self._style_axis(self.ax_features, "Top Features Frequency", ylabel="Frequency")
+        self.right_view_mode = "models"  # "models" | "features" | "complexity"
+        self._last_stats = {}
 
-        self.fig.tight_layout(pad=3.0)
         super().__init__(self.fig)
+        self.render_convergence([], [], [], [], metric_label="Fitness (Objective)")
+        self.render_population({})
 
-    def _style_axis(self, axis, title, xlabel=None, ylabel=None, grid=False):
+    def _style_axis(self, axis, title: str, xlabel: str = "", ylabel: str = "", grid: bool = True):
         axis.set_facecolor(PANEL_BG)
-        axis.set_title(title, fontsize=10, fontweight='bold', color=TEXT_COLOR)
-        if xlabel is not None:
-            axis.set_xlabel(xlabel, color=MUTED_TEXT)
-        if ylabel is not None:
-            axis.set_ylabel(ylabel, color=MUTED_TEXT)
-        axis.tick_params(axis='x', colors=MUTED_TEXT)
-        axis.tick_params(axis='y', colors=MUTED_TEXT)
-        for spine in axis.spines.values():
-            spine.set_color(GRID_COLOR)
+        axis.set_title(title, fontsize=10, fontweight="bold", color=TEXT_COLOR, loc="left", pad=8)
+        axis.set_xlabel(xlabel, color=MUTED_TEXT, fontsize=8.5)
+        axis.set_ylabel(ylabel, color=MUTED_TEXT, fontsize=8.5)
+        axis.tick_params(axis="both", colors=MUTED_TEXT, labelsize=8)
+        axis.spines["top"].set_visible(False)
+        axis.spines["right"].set_visible(False)
+        axis.spines["left"].set_color(GRID_COLOR)
+        axis.spines["bottom"].set_color(GRID_COLOR)
         if grid:
-            axis.grid(True, linestyle='--', alpha=0.35, color=GRID_COLOR)
+            axis.grid(True, linestyle="--", linewidth=0.7, alpha=0.45, color=GRID_COLOR)
 
-    def _style_pie_axis(self):
-        self.ax_model.set_facecolor(PANEL_BG)
-        self.ax_model.set_title("Model Distribution", fontsize=10, fontweight='bold', color=TEXT_COLOR)
-        self.ax_model.set_xticks([])
-        self.ax_model.set_yticks([])
-        for spine in self.ax_model.spines.values():
-            spine.set_color(PANEL_BG)
+    def _draw_empty_hint(self, axis, message: str):
+        axis.text(
+            0.5,
+            0.5,
+            message,
+            transform=axis.transAxes,
+            ha="center",
+            va="center",
+            color=MUTED_TEXT,
+            fontsize=9,
+            style="italic",
+        )
 
-    def plot_multi_data(self, generations, fitness_data, metric_data, metric_name="Accuracy"):
-        """
-        Plots fitness (best/avg) and an additional selected metric (best/avg).
-        Uses twinx for different scales.
-        fitness_data: (best_fitness, avg_fitness)
-        metric_data: (best_metric, avg_metric)
-        """
-        best_fitness, avg_fitness = fitness_data
-        best_metric, avg_metric = metric_data
+    def set_right_view_mode(self, mode: str):
+        self.right_view_mode = mode
+        self.render_population(self._last_stats)
 
+    def render_convergence(
+        self,
+        steps: list,
+        best_series: list,
+        avg_series: list,
+        std_series: list | None = None,
+        metric_label: str = "Fitness (Objective)",
+        x_label: str = "Generation",
+    ):
         self.ax_fitness.clear()
-        # Remove any existing twin axes
-        if hasattr(self, 'ax_secondary'):
-            self.ax_secondary.remove()
-        
-        self.ax_secondary = self.ax_fitness.twinx()
-        
         self._style_axis(
             self.ax_fitness,
-            f"Evolution Progress (Fitness & {metric_name})",
-            xlabel="Generation",
-            ylabel="Fitness (MCC - Penalty)",
-            grid=True
+            f"Evolutionary Convergence — {metric_label}",
+            xlabel=x_label,
+            ylabel=metric_label,
+            grid=True,
         )
-        self._style_secondary_axis(self.ax_secondary, ylabel=metric_name)
 
-        if generations:
-            # 1. Plot Fitness on primary axis
-            ln1 = self.ax_fitness.plot(
-                generations, best_fitness, 'o-', color=BEST_LINE, 
-                linewidth=2.0, markersize=4, label='Best Fitness'
+        if not steps or not best_series:
+            self._draw_empty_hint(
+                self.ax_fitness,
+                "Press 'Run Evolution' to stream live generation telemetry.\n"
+                "Tracks Champion trajectory, population mean, and genetic spread (+/-1 SD).",
             )
-            ln2 = self.ax_fitness.plot(
-                generations, avg_fitness, '--', color=AVG_LINE, 
-                alpha=0.7, linewidth=1.5, label='Avg Fitness'
+            self.draw_idle()
+            return
+
+        x = np.asarray(steps, dtype=np.float64)
+        best = np.asarray(best_series, dtype=np.float64)
+        avg = np.asarray(avg_series, dtype=np.float64)
+
+        if std_series and len(std_series) == len(avg_series):
+            std = np.asarray(std_series, dtype=np.float64)
+            lo = avg - std
+            hi = np.minimum(best, avg + std)
+            self.ax_fitness.fill_between(x, lo, hi, color=BAND_COLOR, alpha=0.14, label="Pop Spread (+/-1 SD)")
+
+        self.ax_fitness.plot(
+            x,
+            best,
+            "o-",
+            color=CHAMPION_COLOR,
+            linewidth=2.2,
+            markersize=4.5,
+            label=f"Champion ({best[-1]:.4f})",
+            zorder=4,
+        )
+        self.ax_fitness.plot(
+            x,
+            avg,
+            "--",
+            color=MEAN_COLOR,
+            linewidth=1.6,
+            alpha=0.9,
+            label=f"Pop Mean ({avg[-1]:.4f})",
+            zorder=3,
+        )
+
+        # Highlight latest champion point
+        self.ax_fitness.scatter([x[-1]], [best[-1]], s=55, color=CHAMPION_COLOR, edgecolors="#ffffff", linewidths=1.0, zorder=5)
+
+        self.ax_fitness.xaxis.set_major_locator(MaxNLocator(integer=True))
+        all_vals = np.concatenate([best, avg])
+        vmin, vmax = float(np.min(all_vals)), float(np.max(all_vals))
+        pad = 0.08 * (vmax - vmin) if vmax > vmin else 0.05
+        self.ax_fitness.set_ylim(vmin - pad, vmax + pad)
+
+        leg = self.ax_fitness.legend(loc="lower right", fontsize=8, frameon=True)
+        leg.get_frame().set_facecolor(SURFACE_BG)
+        leg.get_frame().set_edgecolor(GRID_COLOR)
+        for txt in leg.get_texts():
+            txt.set_color(TEXT_COLOR)
+
+        self.draw_idle()
+
+    def render_population(self, stats: dict):
+        self._last_stats = stats or {}
+        self._render_pareto_panel(self._last_stats)
+        self._render_right_panel(self._last_stats)
+        self.draw_idle()
+
+    def _render_pareto_panel(self, stats: dict):
+        self.ax_pareto.clear()
+        self._style_axis(
+            self.ax_pareto,
+            "Sparsity vs. Quality (Current Population)",
+            xlabel="Selected Features",
+            ylabel="Validation MCC",
+            grid=True,
+        )
+
+        points = stats.get("pareto_points", [])
+        if not points:
+            self._draw_empty_hint(self.ax_pareto, "Population trade-off (Features vs. MCC)\nappears here during evolution.")
+            return
+
+        by_model = {}
+        for n_sel, mcc_val, _fit_val, m_name in points:
+            short = shorten_model_name(m_name)
+            by_model.setdefault(short, ([], []))
+            by_model[short][0].append(n_sel)
+            by_model[short][1].append(mcc_val)
+
+        for i, (m_short, (xs, ys)) in enumerate(sorted(by_model.items())):
+            color = MODEL_PALETTE[i % len(MODEL_PALETTE)]
+            self.ax_pareto.scatter(xs, ys, s=30, alpha=0.78, color=color, edgecolors="none", label=m_short, zorder=3)
+
+        champ = stats.get("champion")
+        if champ:
+            cx = champ.get("n_selected", points[0][0])
+            cy = stats.get("best_mcc", champ.get("mcc", points[0][1]))
+            self.ax_pareto.scatter(
+                [cx],
+                [cy],
+                marker="*",
+                s=160,
+                color=CHAMPION_COLOR,
+                edgecolors="#ffffff",
+                linewidths=0.9,
+                label="Champion",
+                zorder=6,
             )
 
-            # 2. Plot Selected Metric on secondary axis
-            ln3 = self.ax_secondary.plot(
-                generations, best_metric, 's-', color='#a6d189', 
-                linewidth=1.8, markersize=4, label=f'Best {metric_name}'
+        avg_feat = stats.get("avg_features")
+        if avg_feat is not None:
+            self.ax_pareto.axvline(avg_feat, color=MUTED_TEXT, linestyle=":", linewidth=1.1, alpha=0.8)
+
+        self.ax_pareto.xaxis.set_major_locator(MaxNLocator(integer=True))
+        leg = self.ax_pareto.legend(loc="lower right", fontsize=7.5, frameon=True, ncol=2)
+        leg.get_frame().set_facecolor(SURFACE_BG)
+        leg.get_frame().set_edgecolor(GRID_COLOR)
+        for txt in leg.get_texts():
+            txt.set_color(TEXT_COLOR)
+
+    def _render_right_panel(self, stats: dict):
+        self.ax_right.clear()
+        mode = self.right_view_mode
+
+        if mode == "features":
+            self._style_axis(
+                self.ax_right,
+                "Top Selected Features Consensus (%)",
+                xlabel="% of Population Selecting Feature",
+                ylabel="",
+                grid=True,
             )
-            ln4 = self.ax_secondary.plot(
-                generations, avg_metric, ':', color='#eebebe', 
-                alpha=0.7, linewidth=1.5, label=f'Avg {metric_name}'
+            top_feats = stats.get("top_features", [])
+            if not top_feats:
+                self._draw_empty_hint(self.ax_right, "Feature selection consensus\nappears here during evolution.")
+                return
+            items = list(reversed(top_feats[:10]))
+            labels = [str(it[0])[:18] for it in items]
+            pcts = [float(it[1]) for it in items]
+            y_pos = np.arange(len(labels))
+            bars = self.ax_right.barh(y_pos, pcts, color=ACCENT_TEAL, alpha=0.85, height=0.62)
+            self.ax_right.set_yticks(y_pos)
+            self.ax_right.set_yticklabels(labels, fontsize=8, color=TEXT_COLOR)
+            self.ax_right.set_xlim(0, 112)
+            for bar, pct in zip(bars, pcts):
+                self.ax_right.text(
+                    bar.get_width() + 1.5,
+                    bar.get_y() + bar.get_height() / 2.0,
+                    f"{pct:.0f}%",
+                    va="center",
+                    fontsize=7.5,
+                    color=TEXT_COLOR,
+                )
+            return
+
+        if mode == "complexity":
+            self._style_axis(
+                self.ax_right,
+                "Feature Subset Size Distribution",
+                xlabel="Number of Selected Features",
+                ylabel="Individuals",
+                grid=True,
+            )
+            dist = stats.get("complexity_dist", [])
+            if not dist:
+                self._draw_empty_hint(self.ax_right, "Feature count histogram\nappears here during evolution.")
+                return
+            unique_span = max(1, max(dist) - min(dist) + 1)
+            bins = min(20, max(5, unique_span))
+            self.ax_right.hist(dist, bins=bins, color=ACCENT_PURPLE, edgecolor=SURFACE_BG, alpha=0.85)
+            avg_c = float(np.mean(dist))
+            self.ax_right.axvline(avg_c, color=MEAN_COLOR, linestyle="--", linewidth=1.4, label=f"Mean ({avg_c:.1f})")
+            champ = stats.get("champion")
+            if champ:
+                self.ax_right.axvline(
+                    champ.get("n_selected", 0),
+                    color=CHAMPION_COLOR,
+                    linestyle="-",
+                    linewidth=1.6,
+                    label=f"Champ ({champ.get('n_selected', 0)})",
+                )
+            leg = self.ax_right.legend(loc="upper right", fontsize=7.5, frameon=True)
+            leg.get_frame().set_facecolor(SURFACE_BG)
+            leg.get_frame().set_edgecolor(GRID_COLOR)
+            for txt in leg.get_texts():
+                txt.set_color(TEXT_COLOR)
+            return
+
+        # Default: "models" — Clean Horizontal Bar Chart of Competing Classifiers
+        self._style_axis(
+            self.ax_right,
+            "Competing Classifiers in Population",
+            xlabel="Individuals in Generation",
+            ylabel="",
+            grid=True,
+        )
+        model_counts = stats.get("model_counts", {})
+        if not model_counts:
+            self._draw_empty_hint(self.ax_right, "Classifier survival distribution\nappears here during evolution.")
+            return
+
+        champ_model = stats.get("champion", {}).get("model")
+        sorted_items = sorted(model_counts.items(), key=lambda kv: kv[1])
+        total_pop = max(1, sum(v for _, v in sorted_items))
+        labels = [
+            f"* {shorten_model_name(k)}" if k == champ_model else shorten_model_name(k)
+            for k, _ in sorted_items
+        ]
+        counts = [int(v) for _, v in sorted_items]
+        colors = [
+            CHAMPION_COLOR if k == champ_model else MODEL_PALETTE[i % len(MODEL_PALETTE)]
+            for i, (k, _) in enumerate(sorted_items)
+        ]
+
+        y_pos = np.arange(len(labels))
+        bars = self.ax_right.barh(y_pos, counts, color=colors, alpha=0.88, height=0.58)
+        self.ax_right.set_yticks(y_pos)
+        self.ax_right.set_yticklabels(labels, fontsize=8.5, color=TEXT_COLOR)
+        max_c = max(counts) if counts else 1
+        self.ax_right.set_xlim(0, max_c * 1.28 + 0.5)
+        self.ax_right.xaxis.set_major_locator(MaxNLocator(integer=True))
+
+        for bar, cnt in zip(bars, counts):
+            pct = 100.0 * cnt / total_pop
+            self.ax_right.text(
+                bar.get_width() + max_c * 0.03 + 0.1,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"{cnt} ({pct:.0f}%)",
+                va="center",
+                fontsize=8,
+                color=TEXT_COLOR,
             )
 
-            # Combine legends
-            lns = ln1 + ln2 + ln3 + ln4
-            labs = [l.get_label() for l in lns]
-            legend = self.ax_fitness.legend(lns, labs, loc='lower right', fontsize=7)
-            legend.get_frame().set_facecolor(PANEL_BG)
-            legend.get_frame().set_edgecolor(GRID_COLOR)
-            for text in legend.get_texts():
-                text.set_color(TEXT_COLOR)
+    # --- Backward-compatibility wrappers ---
 
-            # Auto-scale limits with padding (avoid fixed normalization)
-            all_f = best_fitness + avg_fitness
-            if all_f:
-                min_f, max_f = min(all_f), max(all_f)
-                padding_f = 0.05 * (max_f - min_f) if max_f != min_f else 0.05
-                self.ax_fitness.set_ylim(min_f - padding_f, max_f + padding_f)
-                
-            all_m = best_metric + avg_metric
-            if all_m:
-                min_m, max_m = min(all_m), max(all_m)
-                padding_m = 0.05 * (max_m - min_m) if max_m != min_m else 0.05
-                self.ax_secondary.set_ylim(min_m - padding_m, max_m + padding_m)
-
-        self.draw()
-
-    def _style_secondary_axis(self, axis, ylabel=None):
-        if ylabel is not None:
-            axis.set_ylabel(ylabel, color='#a6d189')
-        axis.tick_params(axis='y', colors='#a6d189')
-        for spine in axis.spines.values():
-            spine.set_color(GRID_COLOR)
+    def plot_multi_data(self, generations, fitness_data, metric_data, metric_name="MCC"):
+        best_f, avg_f = fitness_data
+        best_m, avg_m = metric_data
+        if metric_name == "Fitness" or not best_m:
+            self.render_convergence(generations, list(best_f), list(avg_f), None, "Fitness (Objective)")
+        else:
+            self.render_convergence(generations, list(best_m), list(avg_m), None, metric_name)
 
     def plot_stats(self, stats):
-        """
-        Updates the pie and bar charts with population statistics.
-        """
-        self.ax_model.clear()
-        self._style_pie_axis()
-        model_counts = stats.get('model_counts', {})
-        if model_counts:
-            labels = list(model_counts.keys())
-            sizes = list(model_counts.values())
-            self.ax_model.pie(
-                sizes,
-                labels=labels,
-                autopct='%1.1f%%',
-                startangle=90,
-                colors=PIE_COLORS[:len(labels)],
-                textprops={'fontsize': 8, 'color': TEXT_COLOR},
-                wedgeprops={'edgecolor': SURFACE_BG, 'linewidth': 1.1}
-            )
-
-        self.ax_features.clear()
-        self._style_axis(self.ax_features, "Complexity Distribution", ylabel="Num Individuals", xlabel="Selected Features")
-        complexity_dist = stats.get('complexity_dist', [])
-        
-        if complexity_dist:
-            # Create a histogram of the number of features selected
-            n_features = stats.get('n_features', max(complexity_dist) if complexity_dist else 100)
-            
-            # User specifically requested setting the number of bins equal to the number of features
-            bins = max(1, n_features)
-            
-            self.ax_features.hist(
-                complexity_dist, 
-                bins=bins, 
-                color=BAR_COLOR, 
-                edgecolor='#eed7ff', 
-                alpha=0.8,
-                label='Individuals'
-            )
-            
-            # Add a vertical line for average
-            avg_c = np.mean(complexity_dist)
-            self.ax_features.axvline(avg_c, color=BEST_LINE, linestyle='--', linewidth=1.5, label='Avg')
-            
-            self.ax_features.legend(fontsize=7, loc='upper right')
-            self.ax_features.tick_params(axis='x', labelsize=8, colors=MUTED_TEXT)
-            self.ax_features.tick_params(axis='y', labelsize=8, colors=MUTED_TEXT)
-
-        self.fig.tight_layout(pad=3.0)
-        self.draw()
+        self.render_population(stats)

@@ -51,6 +51,37 @@ def test_lda_preprocessing(tmp_path):
     assert X_train.shape[1] == 1 # 2 classes -> 1 component
     assert X_train.shape[0] == 100
 
+
+def test_optional_impute_minmax_standard_none_train_to_test(tmp_path):
+    tr_path = tmp_path / "tr.csv"
+    te_path = tmp_path / "te.csv"
+
+    # Train has values [0.0, NaN, 10.0] in col 0 -> mean is 5.0, min=0, max=10
+    df_tr = pd.DataFrame({"f0": [0.0, np.nan, 10.0, 5.0], "f1": [1.0, 2.0, 3.0, 4.0], "y": [0, 1, 0, 1]})
+    # Test has [np.nan, 20.0] in col 0 -> imputed with Train mean (5.0), MinMax scaled by Train [0..10] -> [0.5, 2.0]!
+    df_te = pd.DataFrame({"f0": [np.nan, 20.0], "f1": [1.0, 4.0], "y": [0, 1]})
+    df_tr.to_csv(tr_path, index=False)
+    df_te.to_csv(te_path, index=False)
+
+    # 1. Impute + MinMax (fit strictly on Train -> applied on Test)
+    (X_tr_mm, _, X_te_mm), _ = preprocessing_general(
+        str(tr_path), None, str(te_path), scaler_type="MinMax", impute=True
+    )
+    assert np.allclose(X_tr_mm[:, 0], [0.0, 0.5, 1.0, 0.5])
+    assert np.allclose(X_te_mm[:, 0], [0.5, 2.0])  # 20.0 > 1.0 proves scaler was NOT leaked/refit on Test!
+
+    # 2. No Impute + No Scaler ("None") preserves raw values untouched
+    df_clean = pd.DataFrame({"f0": [10.0, 20.0, 30.0], "f1": [1.0, 2.0, 3.0], "y": [0, 1, 0]})
+    clean_tr = tmp_path / "clean_tr.csv"
+    clean_te = tmp_path / "clean_te.csv"
+    df_clean.to_csv(clean_tr, index=False)
+    df_clean.iloc[:2].to_csv(clean_te, index=False)
+    (X_tr_raw, _, X_te_raw), _ = preprocessing_general(
+        str(clean_tr), None, str(clean_te), scaler_type="None", impute=False
+    )
+    assert np.allclose(X_tr_raw[:, 0], [10.0, 20.0, 30.0])
+    assert np.allclose(X_te_raw[:, 0], [10.0, 20.0])
+
 if __name__ == "__main__":
     import pytest
     pytest.main([__file__])

@@ -1,304 +1,182 @@
+import json
 import logging
+import os
+import subprocess
+import sys
+import tempfile
 import traceback
-import time
-import numpy as np
+from typing import Any, Dict
+
 from PySide6.QtCore import QThread, Signal
-from concurrent.futures import ProcessPoolExecutor
-from sklearn.model_selection import StratifiedKFold
-from evo.runner import Runner
+
 from evo.population import Population
-from evo.utils import Setup, preprocessing_general
-from evo.core import unpack_bits
+from evo.runner import Runner, compute_population_stats
+from evo.utils import Setup, get_default_individual_config
 
-def get_population_stats(population, bits):
-    """
-    Calculate model distribution and complexity distribution from a population.
-    """
-    model_counts = {}
-    n_features = bits['features']
-    complexity_dist = []
-    
-    for ind in population:
-        # Ensure phenotypes are ready for stats
-        ind.ensure_phenotype()
-        
-        # Model type
-        m_type = type(ind.model).__name__ if ind.model is not None else "None"
-        model_counts[m_type] = model_counts.get(m_type, 0) + 1
-        
-        # Count selected features
-        if ind.radiomics is not None:
-            complexity_dist.append(int(ind.radiomics.sum()))
-        else:
-            complexity_dist.append(0)
-            
-    # Calculate population averages for all metrics
-    pop_mcc = np.mean([ind._fitness + (ind.penalty_factor * (ind.radiomics.sum()/n_features)) if ind.radiomics is not None else ind._fitness for ind in population])
-    pop_acc = np.mean([ind.acc if ind.acc is not None else 0 for ind in population])
-    pop_f1 = np.mean([ind.f1 if ind.f1 is not None else 0 for ind in population])
-    pop_prec = np.mean([ind.prec if ind.prec is not None else 0 for ind in population])
-    pop_recall = np.mean([ind.recall if ind.recall is not None else 0 for ind in population])
-    
-    # Get best individual metrics (assuming population is sorted)
-    best = population[0]
-    best_mcc = best._fitness + (best.penalty_factor * (best.radiomics.sum()/n_features)) if best.radiomics is not None else best._fitness
-    
-    return {
-        'model_counts': model_counts,
-        'complexity_dist': complexity_dist,
-        'n_features': n_features,
-        'avg_features': np.mean(complexity_dist) if complexity_dist else 0,
-        'avg_mcc': pop_mcc,
-        'avg_acc': pop_acc,
-        'avg_f1': pop_f1,
-        'avg_prec': pop_prec,
-        'avg_recall': pop_recall,
-        'best_mcc': best_mcc,
-        'best_acc': best.acc if best.acc is not None else 0,
-        'best_f1': best.f1 if best.f1 is not None else 0,
-        'best_prec': best.prec if best.prec is not None else 0,
-        'best_recall': best.recall if best.recall is not None else 0
-    }
+logger = logging.getLogger("evo.gui.worker")
 
-def run_single_fold(args):
-    """
-    Standalone function for running a single fold in a separate process.
-    """
+
+def get_population_stats(population, bits) -> Dict[str, Any]:
+    return compute_population_stats(population, bits)
+
+
+def run_single_fold(args) -> Dict[str, Any]:
+    """Runs a single fold using the unified Runner engine."""
     fold_k, X_train, y_train, X_val, y_val, params = args
-    
-    # Configure Setup
+    save_artifacts = bool(params.get("save_artifacts", False))
+
     setup = Setup(
-        project_prefix=params.get('project_prefix', f'gui_exp_fold_{fold_k}_'),
-        experiment_folder=params.get('experiment_folder', 'experiment'),
-        use_timestamp=params.get('use_timestamp', True),
-        DESCRIPTION=params.get('description', "Evolutionary Feature Selection Experiment"),
-        INDIVIDUAL_CONFIG=params.get('individual_config') or get_default_individual_config()
+        POP_SIZE=int(params.get("pop_size", 50)),
+        PENALTY_FACTOR=float(params.get("penalty_factor", 0.01)),
+        PATIENCE=int(params.get("patience", 300)),
+        RANDOM_SEED=int(params.get("seed", 42)) + int(fold_k),
+        ALLOW_UNSAFE_CODE=bool(params.get("allow_unsafe_code", False)),
+        DESCRIPTION=params.get("description", "Evolutionary Feature Selection Experiment"),
+        INDIVIDUAL_CONFIG=params.get("individual_config") or get_default_individual_config(),
+        FITNESS_CODE=params.get("fitness_code") or None,
+        METADATA=dict(params),
+        project_prefix=f"{params.get('project_prefix', 'gui_exp_')}fold_{fold_k + 1}_",
+        experiment_folder=params.get("experiment_folder", "experiment"),
+        use_timestamp=bool(params.get("use_timestamp", True)),
     )
-    setup.METADATA = params.copy() # Store all input params
-    setup.POP_SIZE = params['pop_size']
-    setup.PENALTY_FACTOR = params.get('penalty_factor', 0.01)
-    
-    # Initialize BITS with features count then calculate filament
-    setup.BITS = {'features': X_train.shape[1]}
+    setup.BITS = {"features": X_train.shape[1]}
     setup.calculate_filament_len()
-    
-    setup.FITNESS_CODE = params.get('fitness_code')
-    
     setup.DATA = (X_train, X_val)
     setup.LABELS = (y_train, y_val)
-    setup.RANDOM_SEED = params.get('seed', 42) + fold_k # vary seed per fold
-    setup.seed_all(setup.RANDOM_SEED)
-    setup.init_rng()
 
     pop = Population(setup=setup)
-    runner = Runner(setup=setup, population=pop)
-    
-    pop.init_population()
-    
-    generations = params.get('generations', 10)
-    alpha = params.get('alpha', 0.5)
-    
-    for epoch in range(generations):
-        runner.step(epoch, generations, alpha=alpha)
-
-    runner.save_best_result()
-    runner.save_detailed_report()
+    runner = Runner(setup=setup, population=pop, write_log_file=save_artifacts)
+    runner.run(
+        generations=int(params.get("generations", 10)),
+        alpha=float(params.get("alpha", 0.5)),
+        save_artifacts=save_artifacts,
+    )
     best = pop.best_individual
-    stats = get_population_stats(pop.population, setup.BITS)
-    
+    stats = compute_population_stats(pop.population, setup.BITS)
     return {
-        'fold': fold_k,
-        'fitness': best.fitness,
-        'acc': best.acc,
-        'f1': best.f1,
-        'prec': best.prec,
-        'recall': best.recall,
-        'model_type': type(best.model).__name__,
-        'features_count': int(best.radiomics.sum()) if best.radiomics is not None else 0,
-        'radiomics': best.radiomics,
-        'stats': stats
+        "fold": fold_k,
+        "fitness": best.fitness,
+        "mcc": best.mcc,
+        "acc": best.acc,
+        "f1": best.f1,
+        "prec": best.prec,
+        "recall": best.recall,
+        "model_type": best.model_name,
+        "features_count": int(best.radiomics.sum()) if best.radiomics is not None else 0,
+        "radiomics": best.radiomics,
+        "stats": stats,
     }
 
+
+def _kill_process_tree(proc: subprocess.Popen):
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 class EvolutionWorker(QThread):
-    generation_completed = Signal(int, float, float, dict) # gen, best, avg, stats
-    finished = Signal(dict) # best results
+    """Thin supervisor driving `python -m evo.cli --config ... --jsonl` as an isolated subprocess."""
+
+    generation_completed = Signal(int, float, float, dict)
+    finished = Signal(dict)
     error = Signal(str)
 
-    def __init__(self, params):
+    def __init__(self, params: Dict[str, Any]):
         super().__init__()
         self.params = params
         self.is_running = True
+        self._proc: subprocess.Popen | None = None
 
     def stop(self):
         self.is_running = False
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write("STOP\n")
+                    proc.stdin.flush()
+                proc.wait(timeout=0.8)
+            except Exception:
+                _kill_process_tree(proc)
 
     def run(self):
+        cfg_file = None
         try:
-            # 1. Data Loading
-            logging.info("📥 Loading and preprocessing data...")
-            data_all, labels_all = preprocessing_general(
-                self.params['train_path'], 
-                self.params['val_path'], 
-                self.params['test_path'],
-                self.params.get('train_labels_path'),
-                self.params.get('val_labels_path'),
-                self.params.get('test_labels_path'),
-                pca=self.params.get('pca', False),
-                lda=self.params.get('lda', False),
-                scaler_type=self.params.get('scaler_type', "Standard")
+            fd, cfg_file = tempfile.mkstemp(prefix="evo_gui_", suffix=".evoconf")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.params, f, indent=2)
+
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            self._proc = subprocess.Popen(
+                [sys.executable, "-m", "evo.cli", "--config", cfg_file, "--jsonl", "--watch-stdin"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                creationflags=creationflags,
             )
-            
-            X_train_full, X_val, X_test = data_all
-            y_train_full, y_val, y_test = labels_all
-            
-            cv_folds = self.params.get('cv_folds', 1)
-            
-            if cv_folds > 1:
-                logging.info(f"🔄 Starting {cv_folds}-fold Macro Cross-Validation...")
-                
-                if X_val is not None:
-                    X_pool = np.vstack((X_train_full, X_val))
-                    y_pool = np.concatenate((y_train_full, y_val))
-                else:
-                    X_pool = X_train_full
-                    y_pool = y_train_full
-                    
-                skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=self.params.get('seed', 42))
-                
-                results_list = []
-                for fold_k, (train_idx, val_idx) in enumerate(skf.split(X_pool, y_pool)):
-                    if not self.is_running:
-                        break
-                    
-                    logging.info(f"▶️ Starting Fold {fold_k + 1}/{cv_folds}")
-                    X_tr, y_tr = X_pool[train_idx], y_pool[train_idx]
-                    X_v, y_v = X_pool[val_idx], y_pool[val_idx]
-                    
-                    args = (fold_k, X_tr, y_tr, X_v, y_v, self.params)
-                    res = run_single_fold(args)
-                    results_list.append(res)
-                    
-                    # Pass stats from the fold
-                    self.generation_completed.emit(fold_k + 1, res['fitness'], res['fitness'], res['stats'])
 
-                if not self.is_running:
-                    return
+            assert self._proc.stdout is not None
+            for raw_line in self._proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.info(line)
+                    continue
 
-                # Aggregate results
-                avg_fitness = np.mean([r['fitness'] for r in results_list])
-                std_fitness = np.std([r['fitness'] for r in results_list])
-                avg_acc = np.mean([r['acc'] for r in results_list])
-                avg_f1 = np.mean([r['f1'] for r in results_list])
-                avg_prec = np.mean([r['prec'] for r in results_list])
-                avg_recall = np.mean([r['recall'] for r in results_list])
-                avg_features = np.mean([r['features_count'] for r in results_list])
-                
-                models = [r['model_type'] for r in results_list]
-                most_common_model = max(set(models), key=models.count)
-                
-                final_results = {
-                    'fitness': avg_fitness,
-                    'acc': avg_acc,
-                    'f1': avg_f1,
-                    'prec': avg_prec,
-                    'recall': avg_recall,
-                    'model_type': f"{most_common_model} (CV mode)",
-                    'features_count': avg_features,
-                    'std_fitness': std_fitness,
-                    'output_folder': None
-                }
-                
-                logging.info(f"🏆 CV Completed. Avg MCC: {avg_fitness:.4f} ± {std_fitness:.4f}")
-                self.finished.emit(final_results)
+                etype = evt.get("event")
+                if etype == "log":
+                    logger.info(evt.get("message", ""))
+                elif etype == "generation":
+                    self.generation_completed.emit(
+                        int(evt["gen"]),
+                        float(evt["best_f"]),
+                        float(evt["avg_f"]),
+                        dict(evt.get("stats", {})),
+                    )
+                elif etype == "finished":
+                    self.finished.emit(dict(evt["results"]))
+                elif etype == "cancelled":
+                    logger.info("Evolution stopped by user.")
+                elif etype == "error":
+                    logger.error(evt.get("traceback") or evt.get("message", "CLI error"))
+                    self.error.emit(evt.get("message", "Unknown CLI error"))
 
-            else:
-                # Normal single run
-                if X_val is None:
-                    if X_test is not None:
-                        data_evo = (X_train_full, X_test)
-                        labels_evo = (y_train_full, y_test)
-                    else:
-                        data_evo = (X_train_full, X_train_full)
-                        labels_evo = (y_train_full, y_train_full)
-                else:
-                    data_evo = (X_train_full, X_val)
-                    labels_evo = (y_train_full, y_val)
-
-                setup = Setup(
-                    project_prefix=self.params.get('project_prefix', 'gui_exp_'),
-                    experiment_folder=self.params.get('experiment_folder', 'experiment'),
-                    use_timestamp=self.params.get('use_timestamp', True),
-                    DESCRIPTION=self.params.get('description', "Evolutionary Feature Selection Experiment"),
-                    INDIVIDUAL_CONFIG=self.params.get('individual_config', {})
-                )
-                setup.METADATA = self.params.copy()
-                setup.POP_SIZE = self.params['pop_size']
-                setup.PENALTY_FACTOR = self.params.get('penalty_factor', 0.01)
-                setup.PATIENCE = self.params.get('patience', 300)
-                
-                # Initialize BITS with features count then calculate filament
-                setup.BITS = {'features': X_train_full.shape[1]}
-                setup.calculate_filament_len()
-                
-                setup.FITNESS_CODE = self.params.get('fitness_code')
-                
-                setup.DATA = data_evo
-                setup.LABELS = labels_evo
-                setup.RANDOM_SEED = self.params.get('seed', 42)
-                setup.seed_all(setup.RANDOM_SEED)
-                setup.init_rng()
-
-                pop = Population(setup=setup)
-                runner = Runner(setup=setup, population=pop)
-                
-                logging.info('🐣 Initializing Population 🐤')
-                pop.init_population()
-                
-                best_f = pop.best_individual.fitness
-                avg_f = sum(ind.fitness for ind in pop.population) / len(pop.population)
-                stats = get_population_stats(pop.population, setup.BITS)
-                self.generation_completed.emit(0, best_f, avg_f, stats)
-
-                generations = self.params.get('generations', 10)
-                alpha = self.params.get('alpha', 0.5)
-                
-                for epoch in range(generations):
-                    start_time = time.time()
-                    if not self.is_running:
-                        logging.info('🛑 Evolution stopped by user.')
-                        break
-                    
-                    runner.step(epoch, generations, alpha=alpha)
-                    
-                    elapsed = time.time() - start_time
-                    best_f = pop.best_individual.fitness
-                    avg_f = sum(ind.fitness for ind in pop.population) / len(pop.population)
-                    
-                    stats = get_population_stats(pop.population, setup.BITS)
-                    stats['gen_time'] = elapsed
-                    stats['eta'] = elapsed * (generations - epoch - 1)
-                    
-                    self.generation_completed.emit(epoch + 1, best_f, avg_f, stats)
-                    runner.log_top_five()
-
-                if self.is_running:
-                    runner.log_tail()
-                    runner.save_best_result()
-                    runner.save_detailed_report()
-                    best = pop.best_individual
-                    results = {
-                        'fitness': best.fitness,
-                        'acc': best.acc,
-                        'f1': best.f1,
-                        'prec': best.prec,
-                        'recall': best.recall,
-                        'model_type': type(best.model).__name__,
-                        'features_count': int(best.radiomics.sum()) if best.radiomics is not None else 0,
-                        'output_folder': setup.project_folder
-                    }
-                    self.finished.emit(results)
+            rc = self._proc.wait(timeout=2)
+            if rc not in (0, 130) and self.is_running:
+                stderr_txt = self._proc.stderr.read().strip() if self._proc.stderr else ""
+                if stderr_txt:
+                    logger.error(stderr_txt)
+                    self.error.emit(stderr_txt.splitlines()[-1])
 
         except Exception as e:
-            err_msg = traceback.format_exc()
-            logging.error(f"FATAL: {err_msg}")
-            self.error.emit(str(e))
+            logger.error(f"FATAL: {traceback.format_exc()}")
+            if self.is_running:
+                self.error.emit(str(e))
+        finally:
+            if self._proc is not None and self._proc.poll() is None:
+                _kill_process_tree(self._proc)
+            if cfg_file and os.path.exists(cfg_file):
+                try:
+                    os.remove(cfg_file)
+                except OSError:
+                    pass
