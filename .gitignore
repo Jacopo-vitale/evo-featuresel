@@ -168,3 +168,5 @@ experiment*
 !.agents/skills/**/*.csv
 evo/core.c
 paper/
+.agents/
+.gemini/
