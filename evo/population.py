@@ -1,11 +1,12 @@
 import atexit
 import logging
-import os
+import math
+import sys
 import threading
 import weakref
 from concurrent.futures import TimeoutError
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from pebble import ProcessPool
@@ -14,6 +15,7 @@ from evo.individual import Individual
 from evo.utils import Setup, evo_core, get_max_workers
 
 pack_bits = evo_core.pack_bits
+count_set_bits_packed = evo_core.count_set_bits_packed
 batch_crossover_packed = evo_core.batch_crossover_packed
 batch_segment_crossover_packed = evo_core.batch_segment_crossover_packed
 batch_mutation_packed = evo_core.batch_mutation_packed
@@ -21,24 +23,61 @@ batch_mutation_prng_packed = evo_core.batch_mutation_prng_packed
 
 logger = logging.getLogger("evo.population")
 
-# Worker-process globals holding open SharedMemory handles and zero-copy NumPy views
+# Relative runtime cost weights for Longest-Processing-Time-First (LPT) worker dispatch
+_MODEL_COST_WEIGHTS = {
+    "GradientBoostingClassifier": 5.0,
+    "MLPClassifier": 4.5,
+    "SVC": 4.0,
+    "RandomForestClassifier": 2.5,
+    "ExtraTreesClassifier": 2.0,
+    "LogisticRegression": 1.2,
+    "KNeighborsClassifier": 1.0,
+    "GaussianNB": 0.5,
+    "DecisionTreeClassifier": 0.6,
+}
+
+# Worker-process globals holding open SharedMemory handles, zero-copy NumPy views, and static run config
 _WORKER_SHM_HANDLES: List[SharedMemory] = []
 _WORKER_DATA: Any = None
 _WORKER_LABELS: Any = None
+_WORKER_CONFIG: Dict[str, Any] = {}
+
+
+def _close_worker_shm() -> None:
+    for shm in _WORKER_SHM_HANDLES:
+        try:
+            shm.close()
+        except Exception:
+            pass
+    _WORKER_SHM_HANDLES.clear()
 
 
 def _attach_shm_array(desc: Dict[str, Any]) -> np.ndarray:
-    shm = SharedMemory(name=desc["name"])
+    # Prevent worker resource_tracker from prematurely unlinking parent-owned /dev/shm segments on POSIX
+    if sys.version_info >= (3, 13):
+        shm = SharedMemory(name=desc["name"], track=False)
+    else:
+        shm = SharedMemory(name=desc["name"])
+        if sys.platform != "win32":
+            try:
+                from multiprocessing import resource_tracker
+
+                resource_tracker.unregister(shm._name, "shared_memory")
+            except Exception:
+                pass
     _WORKER_SHM_HANDLES.append(shm)
-    view = np.ndarray(tuple(desc["shape"]), dtype=np.dtype(desc["dtype"]), buffer=shm.buf)
+    order = desc.get("order", "C")
+    view = np.ndarray(tuple(desc["shape"]), dtype=np.dtype(desc["dtype"]), buffer=shm.buf, order=order)
     view.flags.writeable = False
     return view
 
 
 def _init_worker_shm(payload: Dict[str, Any]):
-    """Attaches read-only SharedMemory NumPy views once per worker process."""
-    global _WORKER_DATA, _WORKER_LABELS, _WORKER_SHM_HANDLES
-    _WORKER_SHM_HANDLES.clear()
+    """Attaches read-only SharedMemory NumPy views and static experiment metadata once per worker."""
+    global _WORKER_DATA, _WORKER_LABELS, _WORKER_CONFIG
+    _close_worker_shm()
+    atexit.register(_close_worker_shm)
+
     mode = payload["mode"]
     if mode == "folds":
         _WORKER_DATA = [(_attach_shm_array(d[0]), _attach_shm_array(d[1])) for d in payload["data"]]
@@ -46,6 +85,7 @@ def _init_worker_shm(payload: Dict[str, Any]):
     else:
         _WORKER_DATA = (_attach_shm_array(payload["data"][0]), _attach_shm_array(payload["data"][1]))
         _WORKER_LABELS = (_attach_shm_array(payload["labels"][0]), _attach_shm_array(payload["labels"][1]))
+    _WORKER_CONFIG = payload.get("config", {})
 
 
 _ACTIVE_POPULATIONS: "weakref.WeakSet[Population]" = weakref.WeakSet()
@@ -63,16 +103,20 @@ atexit.register(_cleanup_all_pools)
 
 
 class Population:
+    """Manages evolutionary population, persistent SharedMemory ProcessPool, and genetic operators."""
+
     def __init__(self, setup: Setup) -> None:
         self.setup = setup
         self._population: List[Individual] = []
         self._offspring: List[Individual] = []
+        self._offspring_genes: Optional[np.ndarray] = None
         self.mutation_rate: float = 0.05
         self.best_individual: Optional[Individual] = None
 
         self._pool: Optional[ProcessPool] = None
         self._shm_blocks: List[SharedMemory] = []
         self._eval_cache: Dict[bytes, Dict[str, Any]] = {}
+        self._phenotype_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self.cancel_event: Optional[threading.Event] = None
         _ACTIVE_POPULATIONS.add(self)
 
@@ -89,44 +133,72 @@ class Population:
 
     @property
     def offspring(self) -> List[Individual]:
+        if not self._offspring and self._offspring_genes is not None:
+            cython_layout = self.setup.get_cython_layout()
+            enabled_models = self._enabled_models()
+            self._offspring = [
+                self._make_individual(
+                    self._offspring_genes[i],
+                    self.setup.RANDOM_SEED,
+                    cython_layout=cython_layout,
+                    enabled_models=enabled_models,
+                )
+                for i in range(self._offspring_genes.shape[0])
+            ]
         return self._offspring
 
     @property
     def bestindividual(self) -> Optional[Individual]:
         return self.best_individual
 
-    def _alloc_shm(self, arr: np.ndarray) -> Dict[str, Any]:
-        c_arr = np.ascontiguousarray(arr)
-        nbytes = max(1, int(c_arr.nbytes))
+    def _alloc_shm(self, arr: np.ndarray, fortran: bool = False) -> Dict[str, Any]:
+        order = "F" if (fortran and arr.ndim == 2) else "C"
+        aligned = np.asfortranarray(arr) if order == "F" else np.ascontiguousarray(arr)
+        nbytes = max(1, int(aligned.nbytes))
         shm = SharedMemory(create=True, size=nbytes)
         self._shm_blocks.append(shm)
-        buf_view = np.ndarray(c_arr.shape, dtype=c_arr.dtype, buffer=shm.buf)
-        buf_view[:] = c_arr
-        return {"name": shm.name, "shape": list(c_arr.shape), "dtype": str(c_arr.dtype)}
+        buf_view = np.ndarray(aligned.shape, dtype=aligned.dtype, buffer=shm.buf, order=order)
+        buf_view[:] = aligned
+        return {"name": shm.name, "shape": list(aligned.shape), "dtype": str(aligned.dtype), "order": order}
 
     def open_pool(self) -> None:
-        """Allocates SharedMemory buffers and starts one persistent pebble ProcessPool."""
+        """Allocates Fortran-contiguous SharedMemory buffers and starts one persistent pebble ProcessPool."""
         if self._pool is not None:
             return
         if self.setup.DATA is None or self.setup.LABELS is None:
             raise ValueError("setup.DATA and setup.LABELS must be set before opening worker pool.")
 
         try:
+            static_cfg = {
+                "filament_len": int(self.setup.FILAMENT_LEN),
+                "bits": dict(self.setup.BITS),
+                "project_folder": self.setup.project_folder,
+                "penalty_factor": float(self.setup.PENALTY_FACTOR),
+                "cython_layout": self.setup.get_cython_layout(),
+                "enabled_models": self._enabled_models(),
+                "fitness_code": getattr(self.setup, "FITNESS_CODE", None),
+                "n_classes": int(getattr(self.setup, "N_CLASSES", 2)),
+                "allow_unsafe_code": bool(getattr(self.setup, "ALLOW_UNSAFE_CODE", False)),
+                "early_stopping_folds": bool(getattr(self.setup, "EARLY_STOPPING_FOLDS", True)),
+            }
+
             if isinstance(self.setup.DATA, list):
                 payload = {
                     "mode": "folds",
-                    "data": [(self._alloc_shm(xtr), self._alloc_shm(xv)) for xtr, xv in self.setup.DATA],
+                    "data": [(self._alloc_shm(xtr, fortran=True), self._alloc_shm(xv, fortran=True)) for xtr, xv in self.setup.DATA],
                     "labels": [(self._alloc_shm(ytr), self._alloc_shm(yv)) for ytr, yv in self.setup.LABELS],
+                    "config": static_cfg,
                 }
             else:
                 payload = {
                     "mode": "single",
-                    "data": (self._alloc_shm(self.setup.DATA[0]), self._alloc_shm(self.setup.DATA[1])),
+                    "data": (self._alloc_shm(self.setup.DATA[0], fortran=True), self._alloc_shm(self.setup.DATA[1], fortran=True)),
                     "labels": (self._alloc_shm(self.setup.LABELS[0]), self._alloc_shm(self.setup.LABELS[1])),
+                    "config": static_cfg,
                 }
 
             explicit_w = getattr(self.setup, "MAX_WORKERS", None)
-            if explicit_w:
+            if explicit_w is not None and int(explicit_w) >= 1:
                 n_workers = max(1, min(int(explicit_w), int(self.setup.POP_SIZE)))
             else:
                 n_workers = max(1, min(get_max_workers(), int(self.setup.POP_SIZE)))
@@ -169,11 +241,19 @@ class Population:
 
     def clear_cache(self) -> None:
         self._eval_cache.clear()
+        self._phenotype_cache.clear()
 
     def _enabled_models(self) -> list:
         return [m for m in self.setup.INDIVIDUAL_CONFIG["models"] if m.get("enabled", True)]
 
-    def _make_individual(self, genes: np.ndarray, random_state: int, cython_layout=None, enabled_models=None) -> Individual:
+    def _make_individual(
+        self,
+        genes: np.ndarray,
+        random_state: int,
+        cython_layout=None,
+        enabled_models=None,
+        packed: bool = True,
+    ) -> Individual:
         if cython_layout is None:
             cython_layout = self.setup.get_cython_layout()
         if enabled_models is None:
@@ -190,6 +270,7 @@ class Population:
             fitness_code=getattr(self.setup, "FITNESS_CODE", None),
             n_classes=getattr(self.setup, "N_CLASSES", 2),
             allow_unsafe_code=getattr(self.setup, "ALLOW_UNSAFE_CODE", False),
+            packed=packed,
         )
         ind.ensure_phenotype()
         return ind
@@ -198,42 +279,43 @@ class Population:
         if genes is None or isinstance(genes, (int, np.integer)):
             unpacked_genes = self.setup.rng.choice(self.setup.GENES, size=self.setup.FILAMENT_LEN).astype(np.int8)
             genes = pack_bits(unpacked_genes)
-        ind = self._make_individual(genes, self.setup.RANDOM_SEED)
+            packed = True
+        else:
+            packed = None
+        ind = self._make_individual(genes, self.setup.RANDOM_SEED, packed=packed)
         ind.fitness_eval(self.setup.DATA, self.setup.LABELS, keep_model=True)
         return ind
 
     @staticmethod
     def _evaluate_individual_worker(args) -> Dict[str, Any]:
-        """Worker entrypoint returning compact scalar telemetry (<128 bytes, no pickled models)."""
-        (
-            genes,
-            filament_len,
-            bits,
-            project_folder,
-            random_state,
-            penalty_factor,
-            cython_layout,
-            enabled_models,
-            fitness_code,
-            n_classes,
-            allow_unsafe_code,
-        ) = args
+        """Worker entrypoint receiving minimal (genes, seed, cutoff) and returning compact scalar telemetry."""
+        genes, random_state, cutoff = args
+        cfg = _WORKER_CONFIG
         ind = Individual(
-            filament_len,
+            cfg["filament_len"],
             genes,
-            bits,
-            project_folder,
+            cfg["bits"],
+            cfg["project_folder"],
             random_state,
-            penalty_factor=penalty_factor,
-            cython_layout=cython_layout,
-            enabled_models=enabled_models,
-            fitness_code=fitness_code,
-            n_classes=n_classes,
-            allow_unsafe_code=allow_unsafe_code,
+            penalty_factor=cfg["penalty_factor"],
+            cython_layout=cfg["cython_layout"],
+            enabled_models=cfg["enabled_models"],
+            fitness_code=cfg["fitness_code"],
+            n_classes=cfg["n_classes"],
+            allow_unsafe_code=cfg["allow_unsafe_code"],
+            packed=True,
         )
-        ind.fitness_eval(_WORKER_DATA, _WORKER_LABELS, keep_model=False)
+        ind.fitness_eval(
+            _WORKER_DATA,
+            _WORKER_LABELS,
+            keep_model=False,
+            cutoff=cutoff,
+            early_stopping_folds=cfg.get("early_stopping_folds", True),
+        )
         return {
             "fitness": ind.fitness,
+            "evaluated": ind.evaluated,
+            "pruned": ind.pruned,
             "mcc": ind.mcc,
             "acc": ind.acc,
             "f1": ind.f1,
@@ -243,7 +325,7 @@ class Population:
         }
 
     def _evaluate_batch(self, genes_list: List[np.ndarray], seed_offset: int) -> List[Individual]:
-        """Evaluates a batch of packed genomes using memoization and the persistent ProcessPool."""
+        """Evaluates a batch of packed genomes with canonical phenotype memoization, LPT dispatch, and cutoff racing."""
         n_total = len(genes_list)
         if n_total == 0:
             return []
@@ -251,85 +333,139 @@ class Population:
         self.open_pool()
         cython_layout = self.setup.get_cython_layout()
         enabled_models = self._enabled_models()
-        fitness_code = getattr(self.setup, "FITNESS_CODE", None)
-        n_classes = getattr(self.setup, "N_CLASSES", 2)
-        allow_unsafe = getattr(self.setup, "ALLOW_UNSAFE_CODE", False)
+
+        # Compute current survivor cutoff for inner-fold racing
+        cutoff: Optional[float] = None
+        if len(self._population) >= int(self.setup.POP_SIZE):
+            tail_fit = self._population[int(self.setup.POP_SIZE) - 1].fitness
+            if math.isfinite(tail_fit):
+                cutoff = float(tail_fit)
 
         ss = np.random.SeedSequence([int(self.setup.RANDOM_SEED), int(seed_offset)])
         child_seeds = [int(s.generate_state(1)[0]) for s in ss.spawn(n_total)]
 
-        # Deduplicate against cross-generation cache and within current batch
-        novel_keys: List[bytes] = []
-        novel_args: List[tuple] = []
-        seen_novel = set()
+        # Instantiate lightweight Individual wrappers once and deduplicate by genotype + canonical phenotype
+        individuals: List[Individual] = []
+        novel_items: List[Tuple[float, bytes, Tuple[Any, ...], tuple]] = []
+        seen_pheno = set()
+        n_feat = int(self.setup.BITS["features"])
 
         for i, genes in enumerate(genes_list):
-            key = np.asarray(genes, dtype=np.uint8).tobytes()
-            if key not in self._eval_cache and key not in seen_novel:
-                seen_novel.add(key)
-                novel_keys.append(key)
-                novel_args.append(
-                    (
-                        np.asarray(genes, dtype=np.uint8),
-                        self.setup.FILAMENT_LEN,
-                        self.setup.BITS,
-                        self.setup.project_folder,
-                        child_seeds[i],
-                        self.setup.PENALTY_FACTOR,
-                        cython_layout,
-                        enabled_models,
-                        fitness_code,
-                        n_classes,
-                        allow_unsafe,
-                    )
-                )
+            g_arr = np.asarray(genes, dtype=np.uint8)
+            g_key = g_arr.tobytes()
+            ind = self._make_individual(
+                g_arr,
+                child_seeds[i],
+                cython_layout=cython_layout,
+                enabled_models=enabled_models,
+                packed=True,
+            )
+            individuals.append(ind)
 
-        if novel_args:
-            cache_hits = n_total - len(novel_args)
+            if g_key in self._eval_cache:
+                continue
+            p_key = ind.canonical_phenotype_key()
+            if p_key in self._phenotype_cache:
+                self._eval_cache[g_key] = self._phenotype_cache[p_key]
+                continue
+            if p_key in seen_pheno:
+                continue
+
+            seen_pheno.add(p_key)
+            n_sel = count_set_bits_packed(g_arr, n_feat) if n_feat > 0 else 1
+            est_cost = _MODEL_COST_WEIGHTS.get(ind.model_name, 2.0) * max(1, n_sel)
+            novel_items.append((est_cost, g_key, p_key, (g_arr, child_seeds[i], cutoff)))
+
+        # Longest-Processing-Time-First (LPT) ordering minimizes generation-barrier straggler tail
+        novel_items.sort(key=lambda item: item[0], reverse=True)
+        batch_results: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+        if novel_items:
+            cache_hits = n_total - len(novel_items)
             if cache_hits > 0:
-                logger.debug(f"Evaluating {len(novel_args)} novel genomes ({cache_hits} cached/duplicate skipped)...")
+                logger.debug(f"Evaluating {len(novel_items)} novel phenotypes ({cache_hits} cached/duplicate skipped)...")
+            novel_args = [item[3] for item in novel_items]
             future = self._pool.map(Population._evaluate_individual_worker, novel_args, timeout=self.setup.PATIENCE)
             iterator = future.result()
             idx = 0
-            while idx < len(novel_keys):
+            timeout_count = 0
+
+            while idx < len(novel_items):
                 if self.cancel_event is not None and self.cancel_event.is_set():
                     future.cancel()
                     self.close_pool(kill=True)
                     break
+                transient_error = False
                 try:
                     res = next(iterator)
                 except StopIteration:
                     break
                 except TimeoutError:
-                    logger.warning("Individual evaluation timed out! Assigning penalty fitness (-1.0).")
-                    res = {"fitness": -1.0, "mcc": 0.0, "acc": 0.0, "f1": 0.0, "prec": 0.0, "recall": 0.0, "cm": None}
+                    timeout_count += 1
+                    transient_error = True
+                    res = {
+                        "fitness": float("-inf"),
+                        "evaluated": False,
+                        "pruned": False,
+                        "mcc": 0.0,
+                        "acc": 0.0,
+                        "f1": 0.0,
+                        "prec": 0.0,
+                        "recall": 0.0,
+                        "cm": None,
+                    }
                 except Exception as error:
+                    transient_error = True
                     logger.error(f"Individual evaluation failed: {error}")
-                    res = {"fitness": -1.0, "mcc": 0.0, "acc": 0.0, "f1": 0.0, "prec": 0.0, "recall": 0.0, "cm": None}
+                    res = {
+                        "fitness": float("-inf"),
+                        "evaluated": False,
+                        "pruned": False,
+                        "mcc": 0.0,
+                        "acc": 0.0,
+                        "f1": 0.0,
+                        "prec": 0.0,
+                        "recall": 0.0,
+                        "cm": None,
+                    }
 
-                # Cache valid evaluations; do not permanently poison cache on transient timeout if cancelled
-                self._eval_cache[novel_keys[idx]] = res
+                _, g_key, p_key, _ = novel_items[idx]
+                batch_results[p_key] = res
+                # Cache only exact completed evaluations (never poison cache on timeout, crash, or early-fold pruning)
+                if not transient_error and not res.get("pruned", False):
+                    self._eval_cache[g_key] = res
+                    self._phenotype_cache[p_key] = res
                 idx += 1
 
-        fallback_res = {"fitness": -1.0, "mcc": 0.0, "acc": 0.0, "f1": 0.0, "prec": 0.0, "recall": 0.0, "cm": None}
-        individuals: List[Individual] = []
-        for i, genes in enumerate(genes_list):
-            key = np.asarray(genes, dtype=np.uint8).tobytes()
-            res = self._eval_cache.get(key, fallback_res)
-            ind = self._make_individual(
-                np.asarray(genes, dtype=np.uint8),
-                child_seeds[i],
-                cython_layout=cython_layout,
-                enabled_models=enabled_models,
-            )
+            if timeout_count > 0:
+                logger.warning(f"{timeout_count} candidate evaluation(s) timed out (patience={self.setup.PATIENCE}s).")
+
+        fallback_res = {
+            "fitness": float("-inf"),
+            "evaluated": False,
+            "pruned": False,
+            "mcc": 0.0,
+            "acc": 0.0,
+            "f1": 0.0,
+            "prec": 0.0,
+            "recall": 0.0,
+            "cm": None,
+        }
+        for ind in individuals:
+            g_key = ind.genes.tobytes()
+            res = self._eval_cache.get(g_key)
+            if res is None:
+                p_key = ind.canonical_phenotype_key()
+                res = self._phenotype_cache.get(p_key) or batch_results.get(p_key) or fallback_res
             ind._fitness = res["fitness"]
+            ind.evaluated = bool(res.get("evaluated", math.isfinite(res["fitness"])))
+            ind.pruned = bool(res.get("pruned", False))
             ind.mcc = res["mcc"]
             ind.acc = res["acc"]
             ind.f1 = res["f1"]
             ind.prec = res["prec"]
             ind.recall = res["recall"]
             ind.cm = res["cm"]
-            individuals.append(ind)
 
         return individuals
 
@@ -342,7 +478,7 @@ class Population:
 
         candidates_genes: List[np.ndarray] = []
 
-        # 1. Dense all-ones seed
+        # 1. Dense all-ones baseline seed
         if pop_size >= 1:
             candidates_genes.append(pack_bits(np.ones(fil_len, dtype=np.int8)))
 
@@ -360,14 +496,23 @@ class Population:
                 candidates_genes.append(pack_bits(genes_unpacked))
 
         n_seeds = len(candidates_genes)
-        # 3. Random individuals for the remainder
-        for _ in range(pop_size - n_seeds):
-            unpacked = self.setup.rng.choice(self.setup.GENES, size=fil_len).astype(np.int8)
-            if n_feat > 0 and not np.any(unpacked[:n_feat]):
-                unpacked[int(self.setup.rng.integers(0, n_feat))] = 1
-            candidates_genes.append(pack_bits(unpacked))
+        # 3. Log-uniform sparsity seeding across [1/n_feat, 0.5] for rapid sparse convergence & faster Gen-1 fits
+        rem = pop_size - n_seeds
+        if rem > 0:
+            low_log = math.log(max(1.0 / max(2, n_feat), 1e-4))
+            high_log = math.log(0.5)
+            for _ in range(rem):
+                unpacked = np.zeros(fil_len, dtype=np.int8)
+                if n_feat > 0:
+                    p_feat = math.exp(float(self.setup.rng.uniform(low_log, high_log)))
+                    unpacked[:n_feat] = (self.setup.rng.random(n_feat) < p_feat).astype(np.int8)
+                    if not np.any(unpacked[:n_feat]):
+                        unpacked[int(self.setup.rng.integers(0, n_feat))] = 1
+                if fil_len > n_feat:
+                    unpacked[n_feat:] = self.setup.rng.choice(self.setup.GENES, size=fil_len - n_feat).astype(np.int8)
+                candidates_genes.append(pack_bits(unpacked))
 
-        logger.info(f"Evaluating initial population ({n_seeds} dense/sparse seeds + {pop_size - n_seeds} random) in parallel...")
+        logger.info(f"Evaluating initial population ({n_seeds} dense/sparse seeds + {rem} log-uniform random) in parallel...")
         self._population = self._evaluate_batch(candidates_genes, seed_offset=0)
         self._population.sort(key=lambda x: x.fitness, reverse=True)
         self.best_individual = self._population[0] if self._population else None
@@ -375,6 +520,8 @@ class Population:
     def crossover(self) -> None:
         n_pop = len(self._population)
         if n_pop == 0:
+            self._offspring = []
+            self._offspring_genes = None
             return
 
         # Tournament selection (k=3): _population is sorted descending, so min index wins tournament
@@ -384,7 +531,8 @@ class Population:
         seeds = self.setup.rng.integers(1, 2**63 - 1, size=n_pop, dtype=np.uint64)
 
         parents_pool = np.array([ind.genes for ind in self._population], dtype=np.uint8)
-        offspring_genes_pool = batch_segment_crossover_packed(
+        n_models = len(self._enabled_models())
+        self._offspring_genes = batch_segment_crossover_packed(
             parents_pool,
             p1_indices,
             p2_indices,
@@ -392,22 +540,21 @@ class Population:
             int(self.setup.BITS["features"]),
             int(self.setup.BITS.get("model_selection", 0)),
             int(self.setup.FILAMENT_LEN),
+            n_models,
         )
-
-        cython_layout = self.setup.get_cython_layout()
-        enabled_models = self._enabled_models()
-        self._offspring = [
-            self._make_individual(
-                offspring_genes_pool[i],
-                self.setup.RANDOM_SEED,
-                cython_layout=cython_layout,
-                enabled_models=enabled_models,
-            )
-            for i in range(n_pop)
-        ]
+        # Defer Individual instantiation until mutation/evaluation to avoid double allocation
+        self._offspring = []
 
     def mutation(self, epoch: int, tot_epoch: int, alpha: float = 0.5) -> None:
-        n_off = len(self._offspring)
+        if self._offspring_genes is not None:
+            offspring_pool = self._offspring_genes.copy()
+            self._offspring_genes = None
+        elif self._offspring:
+            offspring_pool = np.array([ind.genes for ind in self._offspring], dtype=np.uint8)
+        else:
+            return
+
+        n_off = offspring_pool.shape[0]
         if n_off == 0:
             return
 
@@ -420,7 +567,6 @@ class Population:
             self.mutation_rate = float(p_0)
 
         logger.info(f"OpenMP mutation (rate: {self.mutation_rate:.4f}) & parallel evaluation...")
-        offspring_pool = np.array([ind.genes for ind in self._offspring], dtype=np.uint8)
         seeds = self.setup.rng.integers(1, 2**63 - 1, size=n_off, dtype=np.uint64)
 
         mutated_pool = batch_mutation_prng_packed(
@@ -461,4 +607,5 @@ class Population:
 
         self._population = unique_survivors[:n_pop]
         self._offspring.clear()
+        self._offspring_genes = None
         self.best_individual = self._population[0] if self._population else None

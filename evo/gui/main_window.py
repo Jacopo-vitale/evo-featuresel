@@ -3,9 +3,10 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 
 from PySide6.QtCore import Qt, Slot
-from PySide6.QtGui import QAction, QGuiApplication, QIcon
+from PySide6.QtGui import QAction, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -36,7 +37,7 @@ from evo.gui.individual_config_dialog import IndividualConfigDialog
 from evo.gui.logger import QtLoggingHandler
 from evo.gui.widgets import MplCanvas, shorten_model_name
 from evo.gui.worker import EvolutionWorker
-from evo.utils import get_default_individual_config
+from evo.utils import create_demo_csv, get_default_individual_config
 
 
 def _resolve_icon_path() -> str:
@@ -71,6 +72,14 @@ class KpiCard(QFrame):
         layout.addWidget(self.value_lbl)
         layout.addWidget(self.sub_lbl)
 
+    def apply_style(self, scale: float, theme_name: str):
+        muted = "#475569" if theme_name == "light" else "#8b949e"
+        t_pt = max(7, int(round(8.0 * scale)))
+        v_pt = max(12, int(round(15.0 * scale)))
+        self.title_lbl.setStyleSheet(f"color: {muted}; font-size: {t_pt}pt; font-weight: 700; letter-spacing: 0.6px;")
+        self.value_lbl.setStyleSheet(f"color: {self.accent_color}; font-size: {v_pt}pt; font-weight: 800;")
+        self.sub_lbl.setStyleSheet(f"color: {muted}; font-size: {t_pt}pt;")
+
     def update_card(self, value_text: str, sub_text: str = ""):
         self.value_lbl.setText(value_text)
         self.sub_lbl.setText(sub_text)
@@ -90,6 +99,8 @@ class MainWindow(QMainWindow):
         self.fitness_code = DEFAULT_FITNESS_CODE
         self.allow_unsafe_code = False
         self.ui_scale = 1.0
+        self.theme_name = "dark"
+        self._demo_dir: tempfile.TemporaryDirectory | None = None
         self._last_output_folder: str | None = None
         self._latest_selected_features: list[str] = []
         self._initial_best_fitness: float | None = None
@@ -107,6 +118,11 @@ class MainWindow(QMainWindow):
             "F1": {"best": [], "avg": [], "std": []},
             "Precision": {"best": [], "avg": [], "std": []},
             "Recall": {"best": [], "avg": [], "std": []},
+        }
+        self._inner_fold_id: int = 0
+        self._inner_gen: list[int] = []
+        self._inner_metrics = {
+            k: {"best": [], "avg": [], "std": []} for k in self.history_metrics
         }
 
         self._init_ui()
@@ -126,13 +142,15 @@ class MainWindow(QMainWindow):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         root_layout = QHBoxLayout(main_widget)
-        root_layout.setSpacing(14)
-        root_layout.setContentsMargins(12, 10, 12, 10)
+        root_layout.setSpacing(8)
+        root_layout.setContentsMargins(10, 8, 10, 8)
+
+        self.main_splitter = QSplitter(Qt.Horizontal)
 
         # ================= LEFT SIDEBAR (Configuration + Pinned Run Dock) =================
         sidebar_panel = QFrame()
         sidebar_panel.setObjectName("SidebarPanel")
-        sidebar_panel.setFixedWidth(365)
+        sidebar_panel.setMinimumWidth(335)
         sidebar_outer = QVBoxLayout(sidebar_panel)
         sidebar_outer.setContentsMargins(0, 0, 0, 0)
         sidebar_outer.setSpacing(8)
@@ -166,12 +184,18 @@ class MainWindow(QMainWindow):
         dataset_vbox = QVBoxLayout()
         dataset_vbox.setSpacing(6)
 
-        self.train_path = QLineEdit("mock_train_features.csv")
-        self.train_labels_path = QLineEdit("mock_train_labels.csv")
-        self.val_path = QLineEdit("mock_valid_features.csv")
-        self.val_labels_path = QLineEdit("mock_valid_labels.csv")
+        self.train_path = QLineEdit("")
+        self.train_path.setPlaceholderText("Select Train Features CSV...")
+        self.train_labels_path = QLineEdit("")
+        self.train_labels_path.setPlaceholderText("Optional (last column used if empty)")
+        self.val_path = QLineEdit("")
+        self.val_path.setPlaceholderText("Optional Validation CSV...")
+        self.val_labels_path = QLineEdit("")
+        self.val_labels_path.setPlaceholderText("Optional Validation Labels CSV")
         self.test_path = QLineEdit("")
+        self.test_path.setPlaceholderText("Optional Held-Out Test CSV...")
         self.test_labels_path = QLineEdit("")
+        self.test_labels_path.setPlaceholderText("Optional Test Labels CSV")
 
         for le in (
             self.train_path,
@@ -210,10 +234,16 @@ class MainWindow(QMainWindow):
         )
         dataset_vbox.addWidget(self.data_tabs)
 
+        demo_row = QHBoxLayout()
         self.dataset_status_lbl = QLabel("")
         self.dataset_status_lbl.setWordWrap(True)
         self.dataset_status_lbl.setStyleSheet("font-size: 8.5pt; color: #7ee787; padding-top: 2px;")
-        dataset_vbox.addWidget(self.dataset_status_lbl)
+        self.load_demo_btn = QPushButton("Load Demo CSV")
+        self.load_demo_btn.setToolTip("Generate a built-in synthetic 20-feature dataset to try evo-featuresel immediately")
+        self.load_demo_btn.clicked.connect(self._on_load_demo_dataset)
+        demo_row.addWidget(self.dataset_status_lbl, 1)
+        demo_row.addWidget(self.load_demo_btn)
+        dataset_vbox.addLayout(demo_row)
         dataset_group.setLayout(dataset_vbox)
         sidebar.addWidget(dataset_group)
 
@@ -328,7 +358,7 @@ class MainWindow(QMainWindow):
 
         self.patience = QSpinBox()
         self.patience.setRange(1, 3600)
-        self.patience.setValue(20)
+        self.patience.setValue(120)
         self.patience.setSuffix(" s")
         self.patience.setToolTip("Hard OS timeout per individual model fit")
 
@@ -342,6 +372,23 @@ class MainWindow(QMainWindow):
         self.seed.setRange(0, 999999)
         self.seed.setValue(42)
         self.seed.setToolTip("Master seed for deterministic SeedSequence reproducibility")
+
+        self.workers = QSpinBox()
+        self.workers.setRange(0, 128)
+        self.workers.setValue(0)
+        self.workers.setSpecialValueText("Auto")
+        self.workers.setToolTip("Parallel worker processes (0 = Auto CPU detection)")
+
+        self.robustness_runs = QSpinBox()
+        self.robustness_runs.setRange(1, 50)
+        self.robustness_runs.setValue(1)
+        self.robustness_runs.setToolTip("Number of repeated multi-seed runs for feature stability reporting")
+
+        self.early_stop_folds_check = QCheckBox("Fast Inner-Fold Pruning (Cutoff Racing)")
+        self.early_stop_folds_check.setChecked(True)
+        self.early_stop_folds_check.setToolTip(
+            "Aborts remaining inner CV folds when Fold-0 score mathematically cannot beat current elite cutoff"
+        )
 
         ga_grid.addWidget(QLabel("Population:"), 0, 0)
         ga_grid.addWidget(self.pop_size, 0, 1)
@@ -357,7 +404,13 @@ class MainWindow(QMainWindow):
         ga_grid.addWidget(self.cv_folds, 2, 1)
         ga_grid.addWidget(QLabel("Seed:"), 2, 2)
         ga_grid.addWidget(self.seed, 2, 3)
+
+        ga_grid.addWidget(QLabel("Workers:"), 3, 0)
+        ga_grid.addWidget(self.workers, 3, 1)
+        ga_grid.addWidget(QLabel("Multi-Seed:"), 3, 2)
+        ga_grid.addWidget(self.robustness_runs, 3, 3)
         ga_vbox.addLayout(ga_grid)
+        ga_vbox.addWidget(self.early_stop_folds_check)
 
         self.cv_hint_lbl = QLabel("")
         self.cv_hint_lbl.setWordWrap(True)
@@ -415,10 +468,12 @@ class MainWindow(QMainWindow):
         dock_layout.addWidget(self.reset_btn, 1)
         sidebar_outer.addWidget(dock, 0)
 
-        root_layout.addWidget(sidebar_panel, 0)
+        self.main_splitter.addWidget(sidebar_panel)
 
         # ================= RIGHT MAIN MONITORING WORKSPACE =================
-        workspace = QVBoxLayout()
+        workspace_widget = QWidget()
+        workspace = QVBoxLayout(workspace_widget)
+        workspace.setContentsMargins(6, 0, 0, 0)
         workspace.setSpacing(10)
 
         # --- Row 1: Run Status & Progress Header ---
@@ -506,6 +561,11 @@ class MainWindow(QMainWindow):
         self.avg_feat_lbl = QLabel("Pop Avg Features: —")
         self.avg_feat_lbl.setStyleSheet("color: #8b949e; font-size: 8.5pt;")
         chart_toolbar.addWidget(self.avg_feat_lbl)
+        chart_toolbar.addSpacing(8)
+        self.export_plot_btn = QPushButton("Export Plots...")
+        self.export_plot_btn.setToolTip("Save publication-ready 300 DPI PNG or vector PDF/SVG figure")
+        self.export_plot_btn.clicked.connect(self._on_export_plots)
+        chart_toolbar.addWidget(self.export_plot_btn)
         chart_vbox.addLayout(chart_toolbar)
 
         self.canvas = MplCanvas(self, width=9, height=7.2)
@@ -527,8 +587,12 @@ class MainWindow(QMainWindow):
         self.copy_features_btn = QPushButton("Copy Selected Features")
         self.copy_features_btn.setEnabled(False)
         self.copy_features_btn.clicked.connect(self._on_copy_selected_features)
+        self.export_features_btn = QPushButton("Export Features...")
+        self.export_features_btn.setEnabled(False)
+        self.export_features_btn.clicked.connect(self._on_export_selected_features)
         champ_top_row.addWidget(self.champ_headline_lbl, 1)
         champ_top_row.addWidget(self.copy_features_btn)
+        champ_top_row.addWidget(self.export_features_btn)
         champ_layout.addLayout(champ_top_row)
 
         self.champion_inspector = QPlainTextEdit()
@@ -554,6 +618,7 @@ class MainWindow(QMainWindow):
 
         self.console = QPlainTextEdit()
         self.console.setReadOnly(True)
+        self.console.setMaximumBlockCount(3000)
         log_layout.addWidget(self.console, 1)
         self.bottom_tabs.addTab(log_tab, "Engine Console Log")
 
@@ -563,9 +628,14 @@ class MainWindow(QMainWindow):
         v_splitter.setSizes([560, 175])
 
         workspace.addWidget(v_splitter, 1)
-        root_layout.addLayout(workspace, 1)
+        self.main_splitter.addWidget(workspace_widget)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([375, 1005])
+        root_layout.addWidget(self.main_splitter, 1)
 
         self._create_menu_bar()
+        self._bind_shortcuts()
 
     def _build_split_tab(self, feat_edit: QLineEdit, lbl_edit: QLineEdit, hint: str) -> QWidget:
         tab = QWidget()
@@ -581,6 +651,8 @@ class MainWindow(QMainWindow):
             row.addWidget(edit)
             btn = QPushButton("...")
             btn.setFixedWidth(28)
+            btn.setAccessibleName(f"Browse {label_txt.rstrip(':')}")
+            btn.setToolTip(f"Browse for {label_txt.rstrip(':')} CSV file")
             btn.clicked.connect(lambda checked=False, le=edit: self._on_browse_general(le))
             row.addWidget(btn)
             form.addRow(label_txt, row)
@@ -619,8 +691,16 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(fit_config_action)
 
         view_menu = menu_bar.addMenu("View")
+        toggle_theme_act = QAction("Toggle Light / Dark Theme (Ctrl+T)", self)
+        toggle_theme_act.setShortcut(QKeySequence("Ctrl+T"))
+        toggle_theme_act.triggered.connect(self._on_toggle_theme)
+        view_menu.addAction(toggle_theme_act)
+        export_plot_act = QAction("Export Telemetry Plots (PDF/SVG/PNG)...", self)
+        export_plot_act.triggered.connect(self._on_export_plots)
+        view_menu.addAction(export_plot_act)
+        view_menu.addSeparator()
         scale_menu = view_menu.addMenu("Text & UI Scale")
-        for label, val in [("Compact (85%)", 0.85), ("Normal (100%)", 1.0), ("Large (115%)", 1.15)]:
+        for label, val in [("Compact (85%)", 0.85), ("Normal (100%)", 1.0), ("Large (115%)", 1.15), ("Extra Large (130%)", 1.30)]:
             act = QAction(label, self)
             act.triggered.connect(lambda checked=False, s=val: self._on_change_ui_scale(s))
             scale_menu.addAction(act)
@@ -629,6 +709,13 @@ class MainWindow(QMainWindow):
         about_action = QAction("About evo-featuresel...", self)
         about_action.triggered.connect(self._on_about)
         help_menu.addAction(about_action)
+
+    def _bind_shortcuts(self):
+        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._on_load_config)
+        QShortcut(QKeySequence("Ctrl+S"), self, activated=self._on_save_config)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self._on_start() if self.start_btn.isEnabled() else None)
+        QShortcut(QKeySequence("F5"), self, activated=lambda: self._on_start() if self.start_btn.isEnabled() else None)
+        QShortcut(QKeySequence("Escape"), self, activated=lambda: self._on_stop() if self.stop_btn.isEnabled() else None)
 
     # ------------------------------------------------------------------
     # Theme & Live Visual Helpers
@@ -653,108 +740,123 @@ class MainWindow(QMainWindow):
     def _apply_theme(self):
         base_font = max(8, int(round(9.5 * self.ui_scale)))
         group_font = max(9, int(round(10.0 * self.ui_scale)))
+        is_light = self.theme_name == "light"
+        bg = "#f8fafc" if is_light else "#0b0f19"
+        panel = "#ffffff" if is_light else "#131926"
+        border = "#cbd5e1" if is_light else "#273247"
+        text = "#0f172a" if is_light else "#e6edf3"
+        muted = "#475569" if is_light else "#8b949e"
+        accent = "#0284c7" if is_light else "#38bdf8"
+        btn_bg = "#e2e8f0" if is_light else "#1e2636"
+        btn_hover = "#cbd5e1" if is_light else "#2a354b"
+        cfg_bg = "#e0f2fe" if is_light else "#172538"
+        cfg_fg = "#0369a1" if is_light else "#7dd3fc"
+
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
-                background-color: #0d1117;
-                color: #e6edf3;
+                background-color: {bg};
+                color: {text};
                 font-size: {base_font}pt;
             }}
             QFrame#StatusHeader, QFrame#KpiCard, QFrame#ActionDock {{
-                background-color: #151b23;
-                border: 1px solid #2a3441;
+                background-color: {panel};
+                border: 1px solid {border};
                 border-radius: 8px;
             }}
             QGroupBox {{
-                background-color: #151b23;
-                border: 1px solid #2a3441;
+                background-color: {panel};
+                border: 1px solid {border};
                 border-radius: 8px;
                 margin-top: 10px;
                 padding-top: 10px;
                 font-weight: 700;
-                color: #e6edf3;
+                color: {text};
                 font-size: {group_font}pt;
             }}
             QGroupBox::title {{
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 5px;
-                color: #58a6ff;
+                color: {accent};
             }}
             QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
-                background-color: #0d1117;
-                border: 1px solid #30363d;
+                background-color: {bg};
+                border: 1px solid {border};
                 border-radius: 5px;
                 padding: 4px 6px;
-                color: #e6edf3;
+                color: {text};
             }}
-            QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
-                border: 1px solid #58a6ff;
+            QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+                border: 2px solid {accent};
             }}
             QPushButton {{
-                background-color: #21262d;
-                border: 1px solid #363e48;
+                background-color: {btn_bg};
+                border: 1px solid {border};
                 border-radius: 6px;
-                color: #e6edf3;
+                color: {text};
                 padding: 5px 10px;
                 font-weight: 600;
             }}
             QPushButton:hover {{
-                background-color: #2d343e;
-                border-color: #58a6ff;
+                background-color: {btn_hover};
+                border-color: {accent};
+            }}
+            QPushButton:focus, QCheckBox:focus {{
+                border: 2px solid {accent};
+                outline: none;
             }}
             QPushButton:disabled {{
-                background-color: #161b22;
-                color: #484f58;
-                border-color: #21262d;
+                background-color: {panel};
+                color: {muted};
+                border-color: {border};
             }}
             QPushButton#AccentConfigBtn {{
-                background-color: #182332;
-                border: 1px solid #314b6e;
-                color: #a5d6ff;
+                background-color: {cfg_bg};
+                border: 1px solid {accent};
+                color: {cfg_fg};
                 text-align: left;
                 padding: 7px 10px;
             }}
             QPushButton#AccentConfigBtn:hover {{
-                background-color: #203046;
-                border-color: #58a6ff;
+                background-color: {btn_hover};
             }}
             QPushButton#StartBtn {{
-                background-color: #238636;
-                border: 1px solid #2ea043;
+                background-color: #16a34a;
+                border: 1px solid #22c55e;
                 color: #ffffff;
                 font-weight: 800;
             }}
             QPushButton#StartBtn:hover {{
-                background-color: #2ea043;
+                background-color: #15803d;
             }}
             QPushButton#StartBtn:disabled {{
                 background-color: #1a2e22;
                 border-color: #23382b;
-                color: #56685c;
+                color: #7d8f83;
             }}
             QPushButton#StopBtn {{
-                background-color: #8b2635;
-                border: 1px solid #da3633;
+                background-color: #b91c1c;
+                border: 1px solid #ef4444;
                 color: #ffffff;
                 font-weight: 800;
             }}
             QPushButton#StopBtn:hover {{
-                background-color: #b62324;
+                background-color: #991b1b;
             }}
             QPushButton#StopBtn:disabled {{
-                background-color: #25191c;
-                border-color: #362226;
-                color: #634d51;
+                background-color: {panel};
+                border-color: {border};
+                color: {muted};
             }}
             QTabWidget::pane {{
-                border: 1px solid #2a3441;
+                border: 1px solid {border};
                 border-radius: 6px;
-                background-color: #151b23;
+                background-color: {panel};
             }}
             QTabBar::tab {{
-                background-color: #0d1117;
-                color: #8b949e;
-                border: 1px solid #2a3441;
+                background-color: {bg};
+                color: {muted};
+                border: 1px solid {border};
                 border-bottom: none;
                 border-top-left-radius: 5px;
                 border-top-right-radius: 5px;
@@ -763,34 +865,43 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
             }}
             QTabBar::tab:selected {{
-                background-color: #151b23;
-                color: #e6edf3;
-                border-top: 2px solid #58a6ff;
+                background-color: {panel};
+                color: {text};
+                border-top: 2px solid {accent};
+            }}
+            QTabBar::tab:focus {{
+                border: 2px solid {accent};
             }}
             QProgressBar {{
-                background-color: #0d1117;
-                border: 1px solid #30363d;
+                background-color: {bg};
+                border: 1px solid {border};
                 border-radius: 6px;
                 text-align: center;
-                color: #e6edf3;
+                color: {text};
                 font-size: 8pt;
                 font-weight: 700;
             }}
             QProgressBar::chunk {{
-                background-color: #2ea043;
+                background-color: #16a34a;
                 border-radius: 5px;
             }}
             QScrollBar:vertical {{
                 border: none;
-                background: #0d1117;
+                background: {bg};
                 width: 9px;
             }}
             QScrollBar::handle:vertical {{
-                background: #30363d;
+                background: {border};
                 min-height: 24px;
                 border-radius: 4px;
             }}
         """)
+        self.step_title_lbl.setStyleSheet(f"font-weight: 700; color: {text}; font-size: {max(9, int(round(10 * self.ui_scale)))}pt;")
+        self.champ_headline_lbl.setStyleSheet(f"color: {text}; font-weight: 600;")
+        for card in (self.kpi_fitness, self.kpi_mcc, self.kpi_features, self.kpi_model, self.kpi_dynamics):
+            card.apply_style(self.ui_scale, self.theme_name)
+        if hasattr(self, "canvas"):
+            self.canvas.set_theme(self.theme_name, self.ui_scale)
 
     def _refresh_config_badges(self):
         enabled_models = [m["name"] for m in self.individual_config.get("models", []) if m.get("enabled", True)]
@@ -841,6 +952,62 @@ class MainWindow(QMainWindow):
     # Actions & Dialogs
     # ------------------------------------------------------------------
 
+    def _on_toggle_theme(self):
+        self.theme_name = "light" if self.theme_name == "dark" else "dark"
+        self._apply_theme()
+        self.console.appendPlainText(f"Switched theme to {self.theme_name.title()} mode.")
+
+    def _on_load_demo_dataset(self):
+        if self._demo_dir is None:
+            self._demo_dir = tempfile.TemporaryDirectory(prefix="evo_gui_demo_")
+        demo_csv = os.path.join(self._demo_dir.name, "demo_classification.csv")
+        create_demo_csv(demo_csv, seed=self.seed.value())
+        self.train_path.setText(demo_csv)
+        self.train_labels_path.setText("")
+        self.val_path.setText("")
+        self.val_labels_path.setText("")
+        self.test_path.setText("")
+        self.test_labels_path.setText("")
+        self.console.appendPlainText(f"Loaded built-in 20-feature demo dataset: {demo_csv}")
+
+    def _on_export_plots(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Publication Figure",
+            "evo_telemetry.pdf",
+            "Vector PDF (*.pdf);;Vector SVG (*.svg);;High-Res PNG 300 DPI (*.png)",
+        )
+        if not path:
+            return
+        try:
+            self.canvas.export_figure(path, publication_light=True)
+            self.console.appendPlainText(f"Exported publication figure to: {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error", f"Could not export plot:\n{e}")
+
+    def _on_export_selected_features(self):
+        if not self._latest_selected_features:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Selected Features",
+            "selected_features.csv",
+            "CSV (*.csv);;Plain Text (*.txt)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                if path.lower().endswith(".csv"):
+                    f.write("rank,feature_name\n")
+                    for idx, name in enumerate(self._latest_selected_features, start=1):
+                        f.write(f"{idx},{name}\n")
+                else:
+                    f.write("\n".join(self._latest_selected_features) + "\n")
+            self.console.appendPlainText(f"Exported {len(self._latest_selected_features)} selected features to: {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error", f"Could not export features:\n{e}")
+
     def _on_change_ui_scale(self, scale: float):
         self.ui_scale = scale
         self._apply_theme()
@@ -854,6 +1021,7 @@ class MainWindow(QMainWindow):
         dialog = IndividualConfigDialog(self.individual_config, allow_unsafe=self.allow_unsafe_code, parent=self)
         if dialog.exec():
             self.individual_config = dialog.get_updated_config()
+            self.allow_unsafe_code = dialog.get_allow_unsafe()
             self._refresh_config_badges()
             self.console.appendPlainText("Updated model search space & hyperparameter encodings.")
 
@@ -902,7 +1070,18 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.worker.wait(1500)
 
+        def _cleanup_resources():
+            if hasattr(self, "log_handler"):
+                logging.getLogger("evo").removeHandler(self.log_handler)
+            if self._demo_dir is not None:
+                try:
+                    self._demo_dir.cleanup()
+                except Exception:
+                    pass
+                self._demo_dir = None
+
         if self._get_params() == getattr(self, "_last_saved_params", None):
+            _cleanup_resources()
             event.accept()
             return
         reply = QMessageBox.question(
@@ -914,12 +1093,14 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.Save:
             self._on_save_config()
             if self._get_params() == getattr(self, "_last_saved_params", None):
+                _cleanup_resources()
                 event.accept()
             else:
                 event.ignore()
         elif reply == QMessageBox.Cancel:
             event.ignore()
         else:
+            _cleanup_resources()
             event.accept()
 
     # ------------------------------------------------------------------
@@ -939,6 +1120,9 @@ class MainWindow(QMainWindow):
             "seed": self.seed.value(),
             "alpha": self.alpha.value(),
             "cv_folds": self.cv_folds.value(),
+            "workers": self.workers.value() or None,
+            "robustness_runs": self.robustness_runs.value(),
+            "early_stopping_folds": self.early_stop_folds_check.isChecked(),
             "impute": self.impute_check.isChecked(),
             "pca": self.pca_check.isChecked(),
             "lda": self.lda_check.isChecked(),
@@ -970,6 +1154,9 @@ class MainWindow(QMainWindow):
         self.seed.setValue(params.get("seed", 42))
         self.alpha.setValue(params.get("alpha", 0.5))
         self.cv_folds.setValue(params.get("cv_folds", 1))
+        self.workers.setValue(int(params.get("workers") or 0))
+        self.robustness_runs.setValue(int(params.get("robustness_runs", 1)))
+        self.early_stop_folds_check.setChecked(bool(params.get("early_stopping_folds", True)))
         self.impute_check.setChecked(bool(params.get("impute", True)))
         self.pca_check.setChecked(params.get("pca", False))
         self.lda_check.setChecked(params.get("lda", False))
@@ -985,7 +1172,7 @@ class MainWindow(QMainWindow):
             self.scaler_type.setCurrentIndex(idx)
         self.description.setText(params.get("description", "Evo Experiment"))
         self.penalty.setValue(params.get("penalty_factor", 0.01))
-        self.patience.setValue(params.get("patience", 20))
+        self.patience.setValue(params.get("patience", 120))
         self.exp_folder.setText(params.get("experiment_folder", "experiment"))
         self.proj_prefix.setText(params.get("project_prefix", "gui_run_"))
         self.use_timestamp.setChecked(params.get("use_timestamp", True))
@@ -1032,9 +1219,11 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _append_log(self, text):
-        self.console.appendPlainText(text)
         sb = self.console.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        was_at_bottom = sb.value() >= sb.maximum() - 4
+        self.console.appendPlainText(text)
+        if was_at_bottom:
+            sb.setValue(sb.maximum())
 
     def _on_browse_general(self, line_edit):
         file_path, _ = QFileDialog.getOpenFileName(self, "Select CSV File", "", "CSV Files (*.csv);;All Files (*)")
@@ -1089,6 +1278,7 @@ class MainWindow(QMainWindow):
         for w in [
             self.quick_load_btn,
             self.quick_save_btn,
+            self.load_demo_btn,
             self.train_path,
             self.train_labels_path,
             self.val_path,
@@ -1107,6 +1297,9 @@ class MainWindow(QMainWindow):
             self.seed,
             self.alpha,
             self.cv_folds,
+            self.workers,
+            self.robustness_runs,
+            self.early_stop_folds_check,
             self.description,
             self.penalty,
             self.patience,
@@ -1122,14 +1315,20 @@ class MainWindow(QMainWindow):
         self._initial_best_fitness = None
         self._latest_selected_features = []
         self.copy_features_btn.setEnabled(False)
+        self.export_features_btn.setEnabled(False)
         self.history_gen.clear()
         self.history_best_f.clear()
         self.history_avg_f.clear()
         self.history_std_f.clear()
+        self._inner_fold_id = 0
+        self._inner_gen.clear()
         for m in self.history_metrics:
             self.history_metrics[m]["best"].clear()
             self.history_metrics[m]["avg"].clear()
             self.history_metrics[m]["std"].clear()
+            self._inner_metrics[m]["best"].clear()
+            self._inner_metrics[m]["avg"].clear()
+            self._inner_metrics[m]["std"].clear()
         self.progress_bar.setValue(0)
         self.gen_time_lbl.setText("Step: —")
         self.eta_lbl.setText("ETA: —")
@@ -1148,10 +1347,10 @@ class MainWindow(QMainWindow):
         self.individual_config = get_default_individual_config()
         self._set_params(
             {
-                "train_path": "mock_train_features.csv",
-                "train_labels_path": "mock_train_labels.csv",
-                "val_path": "mock_valid_features.csv",
-                "val_labels_path": "mock_valid_labels.csv",
+                "train_path": "",
+                "train_labels_path": "",
+                "val_path": "",
+                "val_labels_path": "",
                 "test_path": "",
                 "test_labels_path": "",
                 "pop_size": 50,
@@ -1159,8 +1358,11 @@ class MainWindow(QMainWindow):
                 "seed": 42,
                 "alpha": 0.5,
                 "cv_folds": 1,
+                "workers": None,
+                "robustness_runs": 1,
+                "early_stopping_folds": True,
                 "penalty_factor": 0.01,
-                "patience": 20,
+                "patience": 120,
                 "fitness_code": "",
                 "allow_unsafe_code": False,
             }
@@ -1208,11 +1410,34 @@ class MainWindow(QMainWindow):
 
         # 2. Update Live KPI Cards & Population Scatter/Bars on every step
         self._update_live_kpis_and_inspector(best_f, avg_f, stats)
-        self.canvas.render_population(stats)
+        self.canvas.render_population(stats, draw=False)
         self.avg_feat_lbl.setText(f"Pop Avg Features: {stats.get('avg_features', 0.0):.1f} / {stats.get('n_features', 0)}")
 
-        # 3. Append to Convergence Line History (skipping inner-CV sub-steps once outer CV points are plotted)
-        if axis_mode != "cv_inner":
+        # 3. Append to Convergence Line History (also live-plot Fold 1 inner gens so chart is never blank!)
+        metric_keys = {"MCC": "mcc", "Accuracy": "acc", "F1": "f1", "Precision": "prec", "Recall": "recall"}
+        if axis_mode == "cv_inner":
+            fold_k = int(stats.get("cv_fold", 1))
+            if fold_k != self._inner_fold_id:
+                self._inner_fold_id = fold_k
+                self._inner_gen.clear()
+                for m in self._inner_metrics:
+                    self._inner_metrics[m]["best"].clear()
+                    self._inner_metrics[m]["avg"].clear()
+                    self._inner_metrics[m]["std"].clear()
+            self._inner_gen.append(gen)
+            std_f = float(stats.get("std_fitness", 0.0))
+            self._inner_metrics["Fitness"]["best"].append(best_f)
+            self._inner_metrics["Fitness"]["avg"].append(avg_f)
+            self._inner_metrics["Fitness"]["std"].append(std_f)
+            for label, key in metric_keys.items():
+                self._inner_metrics[label]["best"].append(float(stats.get(f"best_{key}", 0.0)))
+                self._inner_metrics[label]["avg"].append(float(stats.get(f"avg_{key}", 0.0)))
+                self._inner_metrics[label]["std"].append(float(stats.get(f"std_{key}", 0.0)))
+            if not self.history_gen:
+                self._update_plot(use_inner=True, inner_subtitle=f"Live Fold {fold_k}/{stats.get('cv_total', 1)} Inner Evolution")
+            else:
+                self.canvas.draw_idle()
+        else:
             if self._initial_best_fitness is None:
                 self._initial_best_fitness = best_f
             self.history_gen.append(gen)
@@ -1225,7 +1450,6 @@ class MainWindow(QMainWindow):
             self.history_metrics["Fitness"]["avg"].append(avg_f)
             self.history_metrics["Fitness"]["std"].append(std_f)
 
-            metric_keys = {"MCC": "mcc", "Accuracy": "acc", "F1": "f1", "Precision": "prec", "Recall": "recall"}
             for label, key in metric_keys.items():
                 self.history_metrics[label]["best"].append(float(stats.get(f"best_{key}", 0.0)))
                 self.history_metrics[label]["avg"].append(float(stats.get(f"avg_{key}", 0.0)))
@@ -1273,6 +1497,7 @@ class MainWindow(QMainWindow):
             sel_feats = champ.get("selected_features", [])
             self._latest_selected_features = list(sel_feats)
             self.copy_features_btn.setEnabled(bool(sel_feats))
+            self.export_features_btn.setEnabled(bool(sel_feats))
             self.champ_headline_lbl.setText(
                 f"Champion: {champ.get('model')}  |  Fitness {best_f:.4f}  |  MCC {best_mcc:.4f}  |  "
                 f"{n_sel}/{n_tot} Features Selected ({reduction_pct:.1f}% reduction)"
@@ -1292,9 +1517,21 @@ class MainWindow(QMainWindow):
             ]
             self.champion_inspector.setPlainText("\n".join(inspector_lines))
 
-    def _update_plot(self):
+    def _update_plot(self, use_inner: bool = False, inner_subtitle: str | None = None):
         m = self.metric_selector.currentText()
         label = "Fitness (Objective)" if m == "Fitness" else m
+        if use_inner and self._inner_gen:
+            series = self._inner_metrics.get(m, self._inner_metrics["Fitness"])
+            self.canvas.render_convergence(
+                self._inner_gen,
+                series["best"],
+                series["avg"],
+                series["std"],
+                metric_label=label,
+                x_label="Inner Generation",
+                subtitle=inner_subtitle,
+            )
+            return
         series = self.history_metrics.get(m, self.history_metrics["Fitness"])
         self.canvas.render_convergence(
             self.history_gen,

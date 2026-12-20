@@ -45,4 +45,5 @@ where = ["."]
 include = ["evo*"]
 
 [tool.setuptools.package-data]
+"evo" = ["*.pyx"]
 "evo.gui" = ["assets/*.png"]

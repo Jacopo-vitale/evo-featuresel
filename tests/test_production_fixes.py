@@ -168,7 +168,7 @@ def test_cli_jsonl_and_artifact_integrity(tmp_path):
     fin = next(e["results"] for e in events if e["event"] == "finished")
     assert fin["test_metrics"] is not None  # Held-out X_test evaluated once at end
 
-    artifact = joblib.load(tmp_path / "out" / "smoke_" / "iron_man.joblib")
+    artifact = joblib.load(tmp_path / "out" / "smoke_" / "best_pipeline.joblib")
     assert artifact["best_genes"] is not None
     assert int(np.sum(artifact["best_genes"])) >= 1
     assert artifact["pipeline"] is not None

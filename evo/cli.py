@@ -4,13 +4,15 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import threading
 import traceback
 from typing import Any, Dict
 
 from evo.fitness import validate_fitness_code
+from evo.population import _cleanup_all_pools
 from evo.runner import execute_experiment
-from evo.utils import get_default_individual_config
+from evo.utils import create_demo_csv, get_default_individual_config
 
 
 class _JsonlLogHandler(logging.Handler):
@@ -32,6 +34,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="High-performance Evolutionary Algorithm for joint feature and model selection",
     )
     parser.add_argument("--config", type=str, default=None, help="Path to .evoconf JSON configuration file")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run a self-contained demo classification dataset without needing local CSV files",
+    )
 
     # Dataset arguments
     parser.add_argument("--train_feat", type=str, default=None, help="Path to train features CSV")
@@ -47,7 +54,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None, help="Random seed (default: 42)")
     parser.add_argument("--alpha", type=float, default=None, help="Initial mutation scale alpha (default: 0.5)")
     parser.add_argument("--penalty", type=float, default=None, help="Feature selection penalty factor (default: 0.01)")
-    parser.add_argument("--patience", type=int, default=None, help="Max seconds per individual evaluation (default: 300)")
+    parser.add_argument("--patience", type=int, default=None, help="Max seconds per individual evaluation (default: 120)")
+    parser.add_argument("--workers", type=int, default=None, help="Max parallel worker processes (default: auto)")
+    parser.add_argument(
+        "--early-stopping-folds",
+        dest="early_stopping_folds",
+        action="store_true",
+        default=None,
+        help="Enable inner-fold cutoff racing to prune dominated candidates after Fold 0 (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-early-stopping-folds",
+        dest="early_stopping_folds",
+        action="store_false",
+        help="Disable inner-fold cutoff racing and evaluate every inner fold exhaustively",
+    )
     parser.add_argument("--cv_folds", type=int, default=None, help="Outer Nested Stratified K-Fold CV splits (default: 1)")
     parser.add_argument("--robustness_runs", type=int, default=None, help="Multi-seed stability runs (default: 1)")
 
@@ -64,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--validate-fitness",
         action="store_true",
-        help="Audit and dry-run the fitness formula across 5 edge-case scenarios, then exit",
+        help="Audit and dry-run the fitness formula across 6 edge-case scenarios, then exit",
     )
     parser.add_argument(
         "--allow-unsafe-code",
@@ -83,12 +104,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_params(args: argparse.Namespace) -> Dict[str, Any]:
-    use_mock_defaults = (args.config is None and args.train_feat is None)
     params: Dict[str, Any] = {
-        "train_path": "mock_train_features.csv" if use_mock_defaults else "",
-        "train_labels_path": "mock_train_labels.csv" if use_mock_defaults else "",
-        "val_path": "mock_valid_features.csv" if use_mock_defaults else "",
-        "val_labels_path": "mock_valid_labels.csv" if use_mock_defaults else "",
+        "train_path": "",
+        "train_labels_path": "",
+        "val_path": "",
+        "val_labels_path": "",
         "test_path": "",
         "test_labels_path": "",
         "pop_size": 50,
@@ -96,7 +116,9 @@ def resolve_params(args: argparse.Namespace) -> Dict[str, Any]:
         "seed": 42,
         "alpha": 0.5,
         "penalty_factor": 0.01,
-        "patience": 300,
+        "patience": 120,
+        "workers": None,
+        "early_stopping_folds": True,
         "cv_folds": 1,
         "robustness_runs": 1,
         "impute": True,
@@ -119,7 +141,6 @@ def resolve_params(args: argparse.Namespace) -> Dict[str, Any]:
             loaded = json.load(f)
         params.update(loaded)
 
-    # Apply explicit CLI flag overrides
     overrides = {
         "train_path": args.train_feat,
         "train_labels_path": args.train_labels,
@@ -133,6 +154,8 @@ def resolve_params(args: argparse.Namespace) -> Dict[str, Any]:
         "alpha": args.alpha,
         "penalty_factor": args.penalty,
         "patience": args.patience,
+        "workers": args.workers,
+        "early_stopping_folds": args.early_stopping_folds,
         "cv_folds": args.cv_folds,
         "robustness_runs": args.robustness_runs,
         "impute": args.impute,
@@ -164,20 +187,41 @@ def resolve_params(args: argparse.Namespace) -> Dict[str, Any]:
     return params
 
 
+def _open_jsonl_stream(isolate_fd1: bool = True):
+    """Returns a dedicated text stream for JSONL telemetry and optionally routes C-level FD 1 to stderr."""
+    base_stream = sys.__stdout__ or sys.stdout
+    if not isolate_fd1 or base_stream is None:
+        return base_stream
+    try:
+        fd1 = base_stream.fileno()
+        fd2 = (sys.__stderr__ or sys.stderr).fileno()
+        dup_fd = os.dup(fd1)
+        os.dup2(fd2, fd1)
+        return os.fdopen(dup_fd, "w", encoding="utf-8", buffering=1)
+    except Exception:
+        return base_stream
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cancel_event = threading.Event()
     write_lock = threading.Lock()
-    raw_stdout = sys.__stdout__
+    jsonl_stream = _open_jsonl_stream(isolate_fd1=bool(args.jsonl)) if args.jsonl else (sys.__stdout__ or sys.stdout)
 
     def emit_jsonl(obj: Dict[str, Any]):
+        if jsonl_stream is None:
+            return
         with write_lock:
-            raw_stdout.write(json.dumps(obj) + "\n")
-            raw_stdout.flush()
+            jsonl_stream.write(json.dumps(obj) + "\n")
+            jsonl_stream.flush()
+
+    def _trigger_cancel():
+        cancel_event.set()
+        _cleanup_all_pools()
 
     def _handle_sig(signum, frame):
-        cancel_event.set()
+        _trigger_cancel()
 
     signal.signal(signal.SIGINT, _handle_sig)
     if hasattr(signal, "SIGTERM"):
@@ -188,11 +232,11 @@ def main(argv=None) -> int:
             try:
                 for line in sys.stdin:
                     if line.strip().upper() == "STOP":
-                        cancel_event.set()
+                        _trigger_cancel()
                         return
-                cancel_event.set()
+                _trigger_cancel()
             except Exception:
-                cancel_event.set()
+                _trigger_cancel()
 
         threading.Thread(target=_stdin_watcher, daemon=True).start()
 
@@ -203,7 +247,13 @@ def main(argv=None) -> int:
 
     if args.jsonl:
         evo_logger.addHandler(_JsonlLogHandler(emit_jsonl))
+    else:
+        ch = logging.StreamHandler(stream=sys.stdout)
+        ch.setLevel(logging.INFO)
+        ch.setFormatter(logging.Formatter("%(message)s"))
+        evo_logger.addHandler(ch)
 
+    demo_tmpdir = None
     try:
         params = resolve_params(args)
         if args.validate_fitness:
@@ -217,8 +267,18 @@ def main(argv=None) -> int:
                 sys.stdout.write(json.dumps(report, indent=2) + "\n")
             return 0
 
+        if args.demo and not (params.get("train_path") or params.get("train_feat")):
+            demo_tmpdir = tempfile.TemporaryDirectory(prefix="evo_demo_")
+            demo_csv = os.path.join(demo_tmpdir.name, "demo_dataset.csv")
+            create_demo_csv(demo_csv, seed=int(params.get("seed", 42)))
+            params["train_path"] = demo_csv
+            params["description"] = "Demo Synthetic Classification Dataset (20 features, 6 informative)"
+            evo_logger.info(f"Generated demo dataset at {demo_csv}")
+
         train_path = params.get("train_path") or params.get("train_feat")
-        if not train_path or not os.path.exists(train_path):
+        if not train_path:
+            raise ValueError("No training dataset specified. Pass --train_feat <path.csv>, --config <file.evoconf>, or --demo.")
+        if not os.path.exists(train_path):
             raise FileNotFoundError(f"Train features file not found: {train_path}")
 
         def _on_gen(gen: int, best_f: float, avg_f: float, stats: Dict[str, Any]):
@@ -248,6 +308,9 @@ def main(argv=None) -> int:
         else:
             sys.stderr.write(f"ERROR: {e}\n{tb}")
         return 1
+    finally:
+        if demo_tmpdir is not None:
+            demo_tmpdir.cleanup()
 
 
 if __name__ == "__main__":

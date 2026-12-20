@@ -1,6 +1,6 @@
 import copy
-import importlib
 import json
+import math
 import os
 
 from PySide6.QtCore import Qt
@@ -26,16 +26,57 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from evo.models_registry import TRUSTED_MODEL_PREFIXES, USER_MODELS_PATH, is_trusted_import_path, reload_registry
+from evo.models_registry import (
+    TRUSTED_MODEL_PREFIXES,
+    USER_MODELS_PATH,
+    is_trusted_import_path,
+    reload_registry,
+    resolve_estimator_class,
+)
+
+
+def _parse_categorical_list(text: str):
+    items = []
+    for raw in text.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low == "true":
+            items.append(True)
+        elif low == "false":
+            items.append(False)
+        elif low == "none":
+            items.append(None)
+        else:
+            try:
+                items.append(int(tok))
+            except ValueError:
+                try:
+                    items.append(float(tok))
+                except ValueError:
+                    items.append(tok)
+    return items or [True, False]
+
+
+def _format_float_range(m_bits: int, e_bits: int, s_bits: int) -> str:
+    max_e = (1 << e_bits) - 1 if e_bits > 0 else 0
+    max_frac = ((1 << m_bits) - 1) / float(1 << m_bits) if m_bits > 0 else 0.0
+    hi_exp = min(300.0, max_e + max_frac)
+    hi = 10.0 ** hi_exp
+    lo = (10.0 ** (-hi_exp)) if s_bits > 0 else 1.0
+    n_vals = (1 << (m_bits + e_bits + s_bits))
+    return f"Range: [{lo:.3g} .. {hi:.3g}] ({n_vals:,} log-spaced values)"
 
 
 class NewModelDialog(QDialog):
     def __init__(self, allow_unsafe: bool = False, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Add Custom Model")
-        self.resize(520, 420)
-        self.allow_unsafe = allow_unsafe
+        self.resize(540, 460)
+        self.allow_unsafe = bool(allow_unsafe)
         self.detected_params = {}
+        self.param_checks = {}
         self._init_ui()
 
     def _init_ui(self):
@@ -47,11 +88,17 @@ class NewModelDialog(QDialog):
         self.path_edit = QLineEdit()
         self.path_edit.setPlaceholderText("e.g. sklearn.naive_bayes.GaussianNB")
 
+        self.unsafe_check = QCheckBox("Allow custom local Python imports (outside sklearn/xgboost/lightgbm/catboost)")
+        self.unsafe_check.setChecked(self.allow_unsafe)
+        self.unsafe_check.setStyleSheet("color: #f59e0b; font-size: 8.5pt;")
+        self.unsafe_check.toggled.connect(lambda checked: setattr(self, "allow_unsafe", bool(checked)))
+
         verify_btn = QPushButton("Verify & Discover Parameters")
         verify_btn.clicked.connect(self._on_verify)
 
         form.addRow("Model Name:", self.name_edit)
         form.addRow("Import Path:", self.path_edit)
+        form.addRow("", self.unsafe_check)
         form.addRow(verify_btn)
 
         self.param_scroll = QScrollArea()
@@ -84,21 +131,19 @@ class NewModelDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Restricted Namespace",
-                f"Only {TRUSTED_MODEL_PREFIXES} models are allowed in safe mode.\n"
-                "Enable trusted Python code in Fitness settings to load arbitrary modules.",
+                f"Only {TRUSTED_MODEL_PREFIXES} classifiers are allowed in safe mode.\n"
+                "Tick 'Allow custom local Python imports' above to load arbitrary local modules.",
             )
             return
         try:
-            module_name, class_name = path.rsplit(".", 1)
-            module = importlib.import_module(module_name)
-            model_class = getattr(module, class_name)
+            model_class, _, _ = resolve_estimator_class(path, allow_unsafe=self.allow_unsafe)
             instance = model_class()
             self.detected_params = instance.get_params()
             if not self.name_edit.text().strip():
-                self.name_edit.setText(class_name)
+                self.name_edit.setText(model_class.__name__)
             self._populate_params()
             self.add_btn.setEnabled(True)
-            QMessageBox.information(self, "Success", f"Found {len(self.detected_params)} parameters.")
+            QMessageBox.information(self, "Verified", f"Found {len(self.detected_params)} parameters.")
         except Exception as e:
             QMessageBox.critical(self, "Import Error", f"Could not load model:\n{e}")
 
@@ -118,7 +163,6 @@ class NewModelDialog(QDialog):
 
             p_type = QComboBox()
             p_type.addItems(["bool", "int", "float", "categorical"])
-            # Check bool BEFORE int because isinstance(True, int) is True in Python
             if isinstance(p_val, bool):
                 p_type.setCurrentText("bool")
             elif isinstance(p_val, int):
@@ -160,9 +204,9 @@ class NewModelDialog(QDialog):
 class IndividualConfigDialog(QDialog):
     def __init__(self, current_config, allow_unsafe: bool = False, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Individual Configuration")
-        self.resize(900, 600)
-        self.allow_unsafe = allow_unsafe
+        self.setWindowTitle("Model & Hyperparameter Search Space")
+        self.resize(940, 620)
+        self.allow_unsafe = bool(allow_unsafe)
         self.config = copy.deepcopy(current_config)
         self.model_widgets = {}
         self._init_ui()
@@ -172,8 +216,8 @@ class IndividualConfigDialog(QDialog):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
 
-        header = QLabel("Select models to include in the evolution and configure their hyperparameters.")
-        header.setStyleSheet("font-weight: bold; color: #f2cdcd;")
+        header = QLabel("Select classifiers to include in evolution and tune their encoded hyperparameter ranges.")
+        header.setStyleSheet("font-weight: bold;")
         main_layout.addWidget(header)
 
         self.splitter = QSplitter(Qt.Horizontal)
@@ -186,23 +230,29 @@ class IndividualConfigDialog(QDialog):
         self.model_list.setSpacing(2)
         self.model_list.currentRowChanged.connect(self._on_model_changed)
 
-        left_layout.addWidget(QLabel("Available Models:"))
+        left_layout.addWidget(QLabel("Available Classifiers:"))
         left_layout.addWidget(self.model_list)
         self.splitter.addWidget(left_widget)
 
         self.stack = QStackedWidget()
-        right_container = QGroupBox("Model Parameters")
+        right_container = QGroupBox("Hyperparameter Encoding & Live Range Preview")
         right_layout = QVBoxLayout(right_container)
         right_layout.addWidget(self.stack)
         self.splitter.addWidget(right_container)
 
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([220, 680])
+        self.splitter.setSizes([240, 700])
         main_layout.addWidget(self.splitter)
 
         for model in self.config["models"]:
             self._add_model_to_ui(model)
+
+        self.allow_unsafe_cb = QCheckBox("Allow custom local Python model imports (allow_unsafe_code)")
+        self.allow_unsafe_cb.setChecked(self.allow_unsafe)
+        self.allow_unsafe_cb.setStyleSheet("color: #f59e0b; font-size: 8.5pt;")
+        self.allow_unsafe_cb.toggled.connect(lambda c: setattr(self, "allow_unsafe", bool(c)))
+        main_layout.addWidget(self.allow_unsafe_cb)
 
         btn_layout = QHBoxLayout()
         load_btn = QPushButton("Load .evoind")
@@ -213,7 +263,7 @@ class IndividualConfigDialog(QDialog):
         add_custom_btn.clicked.connect(self._on_add_custom_model)
 
         apply_btn = QPushButton("Apply Configuration")
-        apply_btn.setStyleSheet("background-color: #7fbf7f; color: #11151b; font-weight: bold;")
+        apply_btn.setStyleSheet("background-color: #10b981; color: #0b0f19; font-weight: bold;")
         apply_btn.clicked.connect(self.accept)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -229,10 +279,19 @@ class IndividualConfigDialog(QDialog):
         if self.model_list.count() > 0:
             self.model_list.setCurrentRow(0)
 
+    def get_allow_unsafe(self) -> bool:
+        return bool(self.allow_unsafe)
+
     def _on_add_custom_model(self):
         dialog = NewModelDialog(allow_unsafe=self.allow_unsafe, parent=self)
         if dialog.exec():
+            self.allow_unsafe = dialog.allow_unsafe
+            self.allow_unsafe_cb.setChecked(self.allow_unsafe)
+            # Preserve unsaved dialog edits before appending the new model
+            self.config = self.get_updated_config()
             new_model = dialog.get_model_data()
+            new_model["id"] = len(self.config["models"])
+
             user_models = []
             if os.path.exists(USER_MODELS_PATH):
                 try:
@@ -249,12 +308,10 @@ class IndividualConfigDialog(QDialog):
                 json.dump(user_models, f, indent=4)
 
             reload_registry()
-            from evo.models_registry import MODELS_REGISTRY
-
-            self.config["models"] = copy.deepcopy(MODELS_REGISTRY)
+            self.config["models"].append(copy.deepcopy(new_model))
             self._rebuild_ui()
             self.model_list.setCurrentRow(self.model_list.count() - 1)
-            QMessageBox.information(self, "Success", f"Model '{new_model['name']}' added to registry.")
+            QMessageBox.information(self, "Added", f"Model '{new_model['name']}' added to configuration.")
 
     def _rebuild_ui(self):
         self.model_list.clear()
@@ -286,7 +343,6 @@ class IndividualConfigDialog(QDialog):
         param_widgets = {}
         for p_name, p_data in model["params"].items():
             p_group = QGroupBox(p_name)
-            p_group.setStyleSheet("QGroupBox { border: 1px solid #3b4757; margin-top: 10px; padding-top: 5px; }")
             p_form = QFormLayout()
             p_form.setVerticalSpacing(4)
             p_form.setLabelAlignment(Qt.AlignRight)
@@ -321,47 +377,79 @@ class IndividualConfigDialog(QDialog):
                 if t == "int":
                     bits = QSpinBox()
                     bits.setRange(1, 20)
-                    bits.setValue(data.get("bits", 8))
+                    bits.setValue(int(data.get("bits", 8)))
                     w["layout"].addRow("Bits:", bits)
                     w["bits"] = bits
                     min_val = QSpinBox()
                     min_val.setRange(-999999, 999999)
-                    min_val.setValue(data.get("min", 0))
+                    min_val.setValue(int(data.get("min", 0)))
                     w["layout"].addRow("Min Value:", min_val)
                     w["min"] = min_val
                     max_val = QSpinBox()
                     max_val.setRange(-999999, 999999)
-                    default_max = data.get("max", data.get("min", 0) + (1 << data.get("bits", 8)) - 1)
+                    default_max = int(data.get("max", data.get("min", 0) + (1 << int(data.get("bits", 8))) - 1))
                     max_val.setValue(default_max)
                     w["layout"].addRow("Max Value:", max_val)
                     w["max"] = max_val
+                    preview = QLabel()
+                    preview.setStyleSheet("color: #38bdf8; font-size: 8.5pt;")
+
+                    def _upd_int():
+                        lo, hi = min_val.value(), max_val.value()
+                        n_codes = 1 << bits.value()
+                        preview.setText(f"Range: [{lo} .. {max(lo, hi)}] ({n_codes:,} bit codes)")
+
+                    bits.valueChanged.connect(_upd_int)
+                    min_val.valueChanged.connect(_upd_int)
+                    max_val.valueChanged.connect(_upd_int)
+                    _upd_int()
+                    w["layout"].addRow("Preview:", preview)
                 elif t == "categorical":
-                    bits = QSpinBox()
-                    bits.setRange(1, 16)
-                    bits.setValue(data.get("bits", 2))
-                    w["layout"].addRow("Bits:", bits)
-                    w["bits"] = bits
-                    vals = data.get("values", ["?"])
-                    vals_lbl = QLabel(", ".join(str(v) for v in vals))
-                    vals_lbl.setWordWrap(True)
-                    vals_lbl.setStyleSheet("color: #aab4c3; font-size: 8pt;")
-                    w["layout"].addRow("Values:", vals_lbl)
+                    vals = data.get("values") or [True, False]
+                    vals_edit = QLineEdit(", ".join(str(v) for v in vals))
+                    vals_edit.setPlaceholderText("Comma-separated values, e.g. gini, entropy, log_loss")
+                    w["layout"].addRow("Values:", vals_edit)
+                    w["values_edit"] = vals_edit
+
+                    bits_lbl = QLabel()
+                    bits_lbl.setStyleSheet("color: #38bdf8; font-size: 8.5pt;")
+
+                    def _upd_cat():
+                        parsed = _parse_categorical_list(vals_edit.text())
+                        req_bits = max(1, int(math.ceil(math.log2(max(2, len(parsed))))))
+                        bits_lbl.setText(f"{len(parsed)} option(s) -> {req_bits} bit(s) automatically allocated")
+
+                    vals_edit.textChanged.connect(_upd_cat)
+                    _upd_cat()
+                    w["layout"].addRow("Bit Width:", bits_lbl)
                 elif t == "float":
                     m_bits = QSpinBox()
                     m_bits.setRange(1, 16)
-                    m_bits.setValue(data.get("bits_mantissa", 3))
+                    m_bits.setValue(int(data.get("bits_mantissa", 3)))
                     w["layout"].addRow("Mantissa Bits:", m_bits)
                     w["bits_mantissa"] = m_bits
                     e_bits = QSpinBox()
-                    e_bits.setRange(1, 8)  # Capped at 8 (exponent <= 255) to prevent IEEE-754 float64 overflow
-                    e_bits.setValue(min(8, data.get("bits_exponent", 3)))
+                    e_bits.setRange(1, 8)
+                    e_bits.setValue(min(8, int(data.get("bits_exponent", 3))))
                     w["layout"].addRow("Exponent Bits:", e_bits)
                     w["bits_exponent"] = e_bits
                     s_bits = QSpinBox()
                     s_bits.setRange(0, 1)
-                    s_bits.setValue(data.get("bits_sign", 1))
+                    s_bits.setValue(int(data.get("bits_sign", 1)))
                     w["layout"].addRow("Sign Bit:", s_bits)
                     w["bits_sign"] = s_bits
+
+                    preview = QLabel()
+                    preview.setStyleSheet("color: #38bdf8; font-size: 8.5pt;")
+
+                    def _upd_flt():
+                        preview.setText(_format_float_range(m_bits.value(), e_bits.value(), s_bits.value()))
+
+                    m_bits.valueChanged.connect(_upd_flt)
+                    e_bits.valueChanged.connect(_upd_flt)
+                    s_bits.valueChanged.connect(_upd_flt)
+                    _upd_flt()
+                    w["layout"].addRow("Preview:", preview)
 
             p_type.currentIndexChanged.connect(lambda idx, w=widgets, d=p_data: update_type_ui(idx, w, d))
             p_enable.toggled.connect(p_type.setEnabled)
@@ -401,9 +489,11 @@ class IndividualConfigDialog(QDialog):
                 if p_data["type"] == "int":
                     p_data["bits"] = w["bits"].value()
                     p_data["min"] = w["min"].value()
-                    p_data["max"] = w["max"].value()
+                    p_data["max"] = max(w["min"].value(), w["max"].value())
                 elif p_data["type"] == "categorical":
-                    p_data["bits"] = w["bits"].value()
+                    vals = _parse_categorical_list(w["values_edit"].text())
+                    p_data["values"] = vals
+                    p_data["bits"] = max(1, int(math.ceil(math.log2(max(2, len(vals))))))
                 elif p_data["type"] == "float":
                     p_data["bits_mantissa"] = w["bits_mantissa"].value()
                     p_data["bits_exponent"] = w["bits_exponent"].value()
@@ -420,7 +510,7 @@ class IndividualConfigDialog(QDialog):
             try:
                 with open(file_path, "w", encoding="utf-8") as f:
                     json.dump(self.get_updated_config(), f, indent=4)
-                QMessageBox.information(self, "Success", f"Configuration saved to {file_path}")
+                QMessageBox.information(self, "Saved", f"Configuration saved to {file_path}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to save: {e}")
 

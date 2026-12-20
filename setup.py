@@ -1,13 +1,23 @@
 import os
 import sys
 import tempfile
-from setuptools import setup, Extension
+import warnings
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
-from Cython.Build import cythonize
+from setuptools.errors import CCompilerError, CompileError, PlatformError
+
+try:
+    from Cython.Build import cythonize
+except ImportError:
+    cythonize = None
 
 
 class OpenMPBuildExt(build_ext):
-    """Compiler-aware build_ext supporting MSVC, GCC/Clang, and macOS fallback."""
+    """
+    Compiler-aware build_ext supporting MSVC, GCC/Clang, macOS OpenMP probing,
+    and automatic fallback to pure-NumPy (`evo/_core_fallback.py`) when no C compiler
+    is available (unless EVO_REQUIRE_CYTHON=1 is set).
+    """
 
     def _has_openmp_darwin(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -21,6 +31,18 @@ class OpenMPBuildExt(build_ext):
             except Exception:
                 return False
 
+    def run(self):
+        try:
+            super().run()
+        except (CCompilerError, CompileError, PlatformError, OSError) as exc:
+            if os.environ.get("EVO_REQUIRE_CYTHON") == "1":
+                raise
+            warnings.warn(
+                f"Cython/C extension build failed ({exc}); installing pure-NumPy fallback (evo._core_fallback).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     def build_extensions(self):
         ctype = self.compiler.compiler_type
         if ctype == "msvc":
@@ -29,7 +51,6 @@ class OpenMPBuildExt(build_ext):
             if self._has_openmp_darwin():
                 c_args, l_args = ["-O3", "-Xpreprocessor", "-fopenmp"], ["-lomp"]
             else:
-                # ponytail: single-thread Cython fallback on macOS without Homebrew libomp
                 c_args, l_args = ["-O3"], []
         else:
             c_args, l_args = ["-O3", "-fopenmp"], ["-fopenmp"]
@@ -37,18 +58,27 @@ class OpenMPBuildExt(build_ext):
         for ext in self.extensions:
             ext.extra_compile_args = list(c_args)
             ext.extra_link_args = list(l_args)
-        super().build_extensions()
+        try:
+            super().build_extensions()
+        except (CCompilerError, CompileError, PlatformError, OSError) as exc:
+            if os.environ.get("EVO_REQUIRE_CYTHON") == "1":
+                raise
+            warnings.warn(
+                f"Cython/C extension compilation skipped ({exc}); using pure-NumPy fallback.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
 
-extensions = [
-    Extension(
-        "evo.core",
-        ["evo/core.pyx"],
+ext_modules = []
+if cythonize is not None and os.path.exists("evo/core.pyx"):
+    ext_modules = cythonize(
+        [Extension("evo.core", ["evo/core.pyx"], optional=True)],
+        language_level="3",
     )
-]
 
 setup(
     name="evo-featuresel",
-    ext_modules=cythonize(extensions, language_level="3"),
+    ext_modules=ext_modules,
     cmdclass={"build_ext": OpenMPBuildExt},
 )

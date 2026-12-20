@@ -1,14 +1,20 @@
+import os
+import sys
 import time
 import numpy as np
-import os
-from evo.core import (
-    fast_binary_to_decimal, 
-    pack_bits, 
-    unpack_bits, 
-    decode_individual,
-    fast_crossover_packed, 
-    fast_mutation_packed
-)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from evo.utils import evo_core
+
+fast_binary_to_decimal = evo_core.fast_binary_to_decimal
+pack_bits = evo_core.pack_bits
+unpack_bits = evo_core.unpack_bits
+decode_individual = evo_core.decode_individual
+fast_crossover_packed = evo_core.fast_crossover_packed
+fast_mutation_packed = evo_core.fast_mutation_packed
 
 # --- Original Python Implementations (Simplified for Benchmarking) ---
 
@@ -123,6 +129,29 @@ def run_benchmark():
     print(f"\nUnified Phenotype Decoding:")
     print(f"  Python: {py_time:.4f}s")
     print(f"  C:      {c_time:.4f}s (Speedup: {py_time/c_time:.1f}x)")
+
+    # 5. OpenMP Batch Wide-Genome Geometric-Skip Mutation (L=10,000 bits, Pop=500, p_m=1/L)
+    pop_n, wide_bits = 500, 10000
+    wide_bytes = (wide_bits + 7) // 8
+    rng = np.random.default_rng(42)
+    pool_py = rng.integers(0, 2, size=(pop_n, wide_bits), dtype=np.int8)
+    pool_c = np.ascontiguousarray(rng.integers(0, 256, size=(pop_n, wide_bytes), dtype=np.uint8))
+    seeds = rng.integers(1, 2**63 - 1, size=pop_n, dtype=np.uint64)
+    p_sparse = 1.0 / wide_bits
+
+    start = time.perf_counter()
+    for _ in range(20):
+        mask = rng.random((pop_n, wide_bits)) < p_sparse
+        pool_py ^= mask.astype(np.int8)
+    py_wide = time.perf_counter() - start
+
+    start = time.perf_counter()
+    for _ in range(20):
+        evo_core.batch_mutation_prng_packed(pool_c, p_sparse, seeds, wide_bits)
+    c_wide = time.perf_counter() - start
+    print(f"\nOpenMP Geometric-Skip Batch Mutation (Pop={pop_n}, L={wide_bits}, p_m=1/L x20 gens):")
+    print(f"  NumPy:          {py_wide:.4f}s")
+    print(f"  Cython+OpenMP:  {c_wide:.5f}s (Speedup: {py_wide / max(1e-9, c_wide):.1f}x)")
 
 if __name__ == "__main__":
     run_benchmark()

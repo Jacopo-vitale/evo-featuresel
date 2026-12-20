@@ -19,7 +19,7 @@ def test_all_builtin_presets_pass_5_scenario_audit():
         report = validate_fitness_code(code, penalty_factor=0.02)
         assert report["valid"] is True, f"Preset '{name}' failed safety validation"
         if code:
-            assert len(report["preview_scores"]) == 5
+            assert len(report["preview_scores"]) == 6
 
 
 def test_multiline_formula_and_if_branching():

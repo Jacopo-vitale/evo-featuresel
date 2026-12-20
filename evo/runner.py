@@ -1,6 +1,7 @@
 import csv
 import json
 import logging
+import math
 import os
 import platform
 import sys
@@ -15,7 +16,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 from sklearn.pipeline import Pipeline
 
-from evo.fitness import validate_fitness_code
+from evo.fitness import build_metrics_context, compile_safe_fitness, validate_fitness_code
 from evo.population import Population
 from evo.utils import (
     HAS_CYTHON_CORE,
@@ -50,7 +51,7 @@ def compute_population_stats(
     for idx, ind in enumerate(population):
         ind.ensure_phenotype()
         seen_genomes.add(ind.genes.tobytes())
-        valid = ind.fitness > -1.0
+        valid = math.isfinite(ind.fitness)
         m_type = ind.model_name if valid else "Failed/Timeout"
         model_counts[m_type] = model_counts.get(m_type, 0) + 1
         n_sel = int(ind.radiomics.sum()) if ind.radiomics is not None else 0
@@ -72,7 +73,7 @@ def compute_population_stats(
 
     top_features: List[List[Any]] = []
     if feat_freq is not None and n_features > 0:
-        valid_pop = max(1, sum(1 for ind in population if ind.fitness > -1.0))
+        valid_pop = max(1, sum(1 for ind in population if math.isfinite(ind.fitness)))
         top_idx = np.argsort(feat_freq)[::-1][:12]
         for f_i in top_idx:
             if feat_freq[f_i] > 0:
@@ -80,7 +81,9 @@ def compute_population_stats(
 
     best = population[0]
     best_sel_idx = np.where(best.radiomics)[0].tolist() if best.radiomics is not None else []
-    fit_arr = np.array([ind.fitness for ind in population], dtype=np.float64)
+    valid_fits = [ind.fitness for ind in population if math.isfinite(ind.fitness)]
+    fit_arr = np.array(valid_fits if valid_fits else [-1.0], dtype=np.float64)
+    best_fit_val = float(best.fitness) if math.isfinite(best.fitness) else -1.0
     mcc_arr = np.array([ind.mcc if ind.mcc is not None else 0.0 for ind in population], dtype=np.float64)
     acc_arr = np.array([ind.acc if ind.acc is not None else 0.0 for ind in population], dtype=np.float64)
     f1_arr = np.array([ind.f1 if ind.f1 is not None else 0.0 for ind in population], dtype=np.float64)
@@ -98,7 +101,7 @@ def compute_population_stats(
         "mutation_rate": float(mutation_rate) if mutation_rate is not None else None,
         "avg_fitness": float(np.mean(fit_arr)),
         "std_fitness": float(np.std(fit_arr)),
-        "best_fitness": float(best.fitness),
+        "best_fitness": best_fit_val,
         "avg_mcc": float(np.mean(mcc_arr)),
         "std_mcc": float(np.std(mcc_arr)),
         "avg_acc": float(np.mean(acc_arr)),
@@ -119,10 +122,10 @@ def compute_population_stats(
             "params": best.model_param or {},
             "n_selected": len(best_sel_idx),
             "n_total": n_features,
-            "selected_features": [_feat_label(i) for i in best_sel_idx[:60]],
+            "selected_features": [_feat_label(i) for i in best_sel_idx[:5000]],
             "total_selected": len(best_sel_idx),
             "cm": best.cm,
-            "fitness": float(best.fitness),
+            "fitness": best_fit_val,
             "mcc": float(best.mcc if best.mcc is not None else 0.0),
             "acc": float(best.acc if best.acc is not None else 0.0),
             "f1": float(best.f1 if best.f1 is not None else 0.0),
@@ -141,9 +144,12 @@ def _build_inner_folds(
     scaler_type: str = "Standard",
     impute: bool = True,
     n_inner: int = 3,
-) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]]]:
-    """Builds leak-free inner CV splits where preprocessing is fitted strictly inside each inner train split."""
-    _, counts = np.unique(y, return_counts=True)
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], List[Tuple[np.ndarray, np.ndarray]], Optional[int], Optional[int]]:
+    """
+    Builds leak-free inner CV splits where preprocessing (including PCA/LDA) is fitted
+    strictly inside each inner training split with a fixed component count across folds.
+    """
+    classes, counts = np.unique(y, return_counts=True)
     min_class = int(counts.min()) if len(counts) > 0 else 0
     k = min(n_inner, min_class)
 
@@ -154,7 +160,6 @@ def _build_inner_folds(
         skf = StratifiedKFold(n_splits=k, shuffle=True, random_state=seed)
         splits = list(skf.split(X_raw, y))
     else:
-        # Fallback for tiny toy arrays with <2 samples in minority class
         sss = StratifiedShuffleSplit(n_splits=1, test_size=max(1, len(y) // 4), random_state=seed)
         try:
             splits = list(sss.split(X_raw, y))
@@ -162,14 +167,39 @@ def _build_inner_folds(
             mid = max(1, (len(y) * 3) // 4)
             splits = [(np.arange(mid), np.arange(mid, max(mid + 1, len(y))) % len(y))]
 
+    # Determine a fixed component count strictly from inner training dimensions/Fold-0 train so
+    # every inner fold (and outer train) has identical chromosome feature width with zero leakage.
+    pca_comp: Optional[int] = None
+    lda_comp: Optional[int] = None
+    min_inner_tr_n = min(len(tr_idx) for tr_idx, _ in splits)
+    n_raw_feat = int(X_raw.shape[1])
+
+    if pca:
+        tr0_idx = splits[0][0]
+        X_probe, _, _, _ = fit_transform_splits(
+            X_raw[tr0_idx], y[tr0_idx], None, None, pca=True, lda=False, scaler_type=scaler_type, impute=impute
+        )
+        pca_comp = max(1, min(int(X_probe.shape[1]), n_raw_feat, max(1, min_inner_tr_n - 1)))
+    elif lda:
+        lda_comp = max(1, min(len(classes) - 1, n_raw_feat))
+
     for tr_idx, val_idx in splits:
         X_tr_t, X_v_t, _, _ = fit_transform_splits(
-            X_raw[tr_idx], y[tr_idx], X_raw[val_idx], None, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute
+            X_raw[tr_idx],
+            y[tr_idx],
+            X_raw[val_idx],
+            None,
+            pca=pca,
+            lda=lda,
+            scaler_type=scaler_type,
+            impute=impute,
+            pca_components=pca_comp,
+            lda_components=lda_comp,
         )
         data_folds.append((X_tr_t, X_v_t))
         label_folds.append((y[tr_idx], y[val_idx]))
 
-    return data_folds, label_folds
+    return data_folds, label_folds, pca_comp, lda_comp
 
 
 class Runner:
@@ -232,7 +262,7 @@ class Runner:
             ind.ensure_phenotype()
 
         best = self.population.best_individual
-        if best is None or best.fitness <= -1.0:
+        if best is None or not math.isfinite(best.fitness):
             return
 
         if X_train_fit is not None and y_train_fit is not None:
@@ -251,7 +281,7 @@ class Runner:
             X_te, y_te = self.test_data
             preds_te = best.model.predict(X_te[:, best.radiomics])
             best.preds = preds_te
-            n_cls = max(self.setup.N_CLASSES, int(np.max(y_te)) + 1, int(np.max(preds_te)) + 1)
+            n_cls = max(self.setup.N_CLASSES, int(np.max(y_te)) + 1)
             mcc, acc, f1, prec, rec, cm = evo_core.fast_classification_metrics(
                 np.asarray(y_te, dtype=np.int64), np.asarray(preds_te, dtype=np.int64), n_cls
             )
@@ -281,7 +311,7 @@ class Runner:
         best.ensure_phenotype()
 
         self.setup.ensure_project_folder()
-        result_path = os.path.abspath(os.path.join(self.setup.project_folder, "iron_man.joblib"))
+        result_path = os.path.abspath(os.path.join(self.setup.project_folder, "best_pipeline.joblib"))
         payload = {
             "best_model": best.model,
             "pipeline": self.build_full_pipeline(),
@@ -344,7 +374,8 @@ class Runner:
                     break
 
                 feat_names = self.dataset_meta.get("feature_names")
-                if on_generation is not None and n_runs == 1:
+                total_steps_all = n_runs * (generations + 1)
+                if on_generation is not None:
                     stats0 = compute_population_stats(
                         self.population.population,
                         self.setup.BITS,
@@ -352,8 +383,10 @@ class Runner:
                         mutation_rate=self.population.mutation_rate,
                     )
                     stats0["axis_mode"] = "generation"
-                    stats0["progress_current"] = 0
-                    stats0["progress_total"] = generations
+                    stats0["robustness_run"] = run_idx + 1
+                    stats0["robustness_total"] = n_runs
+                    stats0["progress_current"] = run_idx * (generations + 1)
+                    stats0["progress_total"] = total_steps_all if n_runs > 1 else generations
                     on_generation(0, stats0["best_fitness"], stats0["avg_fitness"], stats0)
 
                 for epoch in range(generations):
@@ -370,7 +403,7 @@ class Runner:
                         break
 
                     self.log_top_five()
-                    if on_generation is not None and n_runs == 1:
+                    if on_generation is not None:
                         stats = compute_population_stats(
                             self.population.population,
                             self.setup.BITS,
@@ -378,10 +411,14 @@ class Runner:
                             mutation_rate=self.population.mutation_rate,
                         )
                         stats["axis_mode"] = "generation"
-                        stats["progress_current"] = epoch + 1
-                        stats["progress_total"] = generations
+                        stats["robustness_run"] = run_idx + 1
+                        stats["robustness_total"] = n_runs
+                        done_s = run_idx * (generations + 1) + epoch + 1
+                        stats["progress_current"] = done_s if n_runs > 1 else (epoch + 1)
+                        stats["progress_total"] = total_steps_all if n_runs > 1 else generations
                         stats["gen_time"] = elapsed
-                        stats["eta"] = elapsed * (generations - epoch - 1)
+                        rem_s = (total_steps_all - done_s) if n_runs > 1 else (generations - epoch - 1)
+                        stats["eta"] = elapsed * max(0, rem_s)
                         on_generation(epoch + 1, stats["best_fitness"], stats["avg_fitness"], stats)
 
                     if self.population.best_individual and self.population.best_individual.fitness >= target:
@@ -465,6 +502,10 @@ class Runner:
             json.dump(config_dict, f, indent=4)
 
         manifest_path = os.path.join(self.setup.project_folder, "manifest.json")
+        best_ind = self.population.best_individual
+        sel_idx = np.where(best_ind.radiomics)[0].tolist() if (best_ind and best_ind.radiomics is not None) else []
+        f_names = self.dataset_meta.get("feature_names") or []
+        sel_names = [str(f_names[i]) if i < len(f_names) else f"F{i}" for i in sel_idx]
         manifest = {
             "python_version": sys.version,
             "platform": platform.platform(),
@@ -472,6 +513,8 @@ class Runner:
             "sklearn_version": sklearn.__version__,
             "cython_core_active": HAS_CYTHON_CORE,
             "seed": self.setup.RANDOM_SEED,
+            "selected_feature_indices": sel_idx,
+            "selected_features": sel_names,
             "dataset_sha256": {
                 "train": file_sha256(config_dict.get("train_path") or config_dict.get("train_feat")),
                 "val": file_sha256(config_dict.get("val_path") or config_dict.get("val_feat")),
@@ -579,9 +622,17 @@ def execute_experiment(
     seed = int(params.get("seed", 42))
     alpha = float(params.get("alpha", 0.5))
     penalty = float(params.get("penalty_factor", params.get("penalty", 0.01)))
-    patience = int(params.get("patience", 300))
+    patience = int(params.get("patience", 120))
+    workers = params.get("workers")
+    workers = int(workers) if workers not in (None, "", 0) else None
+    early_stopping_folds = bool(params.get("early_stopping_folds", True))
     cv_folds = int(params.get("cv_folds", 1))
     robustness_runs = int(params.get("robustness_runs", 1))
+    if pop_size < 1 or generations < 0 or patience <= 0 or cv_folds < 1 or robustness_runs < 1:
+        raise ValueError(
+            f"Invalid experiment bounds: pop_size={pop_size}, generations={generations}, "
+            f"patience={patience}, cv_folds={cv_folds}, robustness_runs={robustness_runs}."
+        )
     allow_unsafe = bool(params.get("allow_unsafe_code", False))
     exp_folder = params.get("experiment_folder") or params.get("exp_folder") or "experiment"
     proj_prefix = params.get("project_prefix") if params.get("project_prefix") is not None else params.get("prefix", "run_")
@@ -631,27 +682,30 @@ def execute_experiment(
             X_outer_tr, y_outer_tr = X_pool[tr_idx], y_pool[tr_idx]
             X_outer_val, y_outer_val = X_pool[outer_val_idx], y_pool[outer_val_idx]
 
-            # Inner CV folds fit preprocessing strictly inside inner training subsets
-            inner_data, inner_labels = _build_inner_folds(
+            # Leak-free inner CV folds: preprocessing (including PCA/LDA) fitted strictly inside each inner train split
+            inner_data, inner_labels, pca_comp, lda_comp = _build_inner_folds(
                 X_outer_tr, y_outer_tr, seed=seed + fold_k, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute, n_inner=3
             )
-            # Fit outer-fold preprocessor strictly on X_outer_tr for unbiased post-evolution evaluation on X_outer_val
+            # Fit outer-fold preprocessor strictly on X_outer_tr using matching component count for unbiased outer eval
             X_outer_tr_t, X_outer_val_t, _, fold_preproc = fit_transform_splits(
-                X_outer_tr, y_outer_tr, X_outer_val, None, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute
+                X_outer_tr,
+                y_outer_tr,
+                X_outer_val,
+                None,
+                pca=pca,
+                lda=lda,
+                scaler_type=scaler_type,
+                impute=impute,
+                pca_components=pca_comp,
+                lda_components=lda_comp,
             )
-            # Note: when PCA/LDA changes column counts across inner folds vs outer train, align feature count using X_outer_tr_t
-            if pca or lda:
-                # Split already-fitted X_outer_tr_t into inner folds so chromosome length n_features is fixed across inner folds
-                skf_in = StratifiedKFold(n_splits=min(3, int(np.bincount(y_outer_tr).min())), shuffle=True, random_state=seed + fold_k)
-                inner_data, inner_labels = [], []
-                for itr, ival in skf_in.split(X_outer_tr_t, y_outer_tr):
-                    inner_data.append((X_outer_tr_t[itr], X_outer_tr_t[ival]))
-                    inner_labels.append((y_outer_tr[itr], y_outer_tr[ival]))
 
             fold_setup = Setup(
                 POP_SIZE=pop_size,
                 PENALTY_FACTOR=penalty,
                 PATIENCE=patience,
+                MAX_WORKERS=workers,
+                EARLY_STOPPING_FOLDS=early_stopping_folds,
                 RANDOM_SEED=seed + fold_k,
                 N_CLASSES=n_classes,
                 ALLOW_UNSAFE_CODE=allow_unsafe,
@@ -716,14 +770,35 @@ def execute_experiment(
             stats["progress_total"] = cv_folds * (generations + 1)
             stats["gen_time"] = elapsed_fold
             stats["eta"] = elapsed_fold * (cv_folds - fold_k - 1)
-            # Report unbiased outer-fold test metrics
+            # Report unbiased outer-fold test metrics (respecting custom fitness_code when supplied)
             outer_mcc = outer_m.get("mcc", res["mcc"])
-            outer_fitness = float(outer_mcc - penalty * (res["features_count"] / max(1, fold_setup.BITS["features"])))
+            outer_acc = outer_m.get("acc", res["acc"])
+            outer_f1 = outer_m.get("f1", res["f1"])
+            outer_prec = outer_m.get("prec", res["prec"])
+            outer_rec = outer_m.get("recall", res["recall"])
+            if fitness_code:
+                outer_ctx = build_metrics_context(
+                    mcc=outer_mcc,
+                    acc=outer_acc,
+                    f1=outer_f1,
+                    prec=outer_prec,
+                    recall=outer_rec,
+                    cm=outer_m.get("cm"),
+                    n_features=fold_setup.BITS["features"],
+                    n_selected=res["features_count"],
+                    penalty_factor=penalty,
+                    n_classes=n_classes,
+                )
+                outer_fn = compile_safe_fitness(fitness_code)
+                dummy = np.zeros(1, dtype=np.int64)
+                outer_fitness = float(outer_fn(dummy, dummy, fold_setup.BITS["features"], res["features_count"], outer_ctx))
+            else:
+                outer_fitness = float(outer_mcc - penalty * (res["features_count"] / max(1, fold_setup.BITS["features"])))
             stats["best_mcc"] = outer_mcc
-            stats["best_acc"] = outer_m.get("acc", res["acc"])
-            stats["best_f1"] = outer_m.get("f1", res["f1"])
-            stats["best_prec"] = outer_m.get("prec", res["prec"])
-            stats["best_recall"] = outer_m.get("recall", res["recall"])
+            stats["best_acc"] = outer_acc
+            stats["best_f1"] = outer_f1
+            stats["best_prec"] = outer_prec
+            stats["best_recall"] = outer_rec
 
             fold_record = {
                 "fold": fold_k + 1,
@@ -772,30 +847,36 @@ def execute_experiment(
         return summary
 
     # --- Mode B: Single Run (with leak-free inner CV when val_path is omitted, and strict held-out test eval) ---
-    X_tr_t, X_val_t, X_te_t, preproc = fit_transform_splits(
-        X_train_raw, y_train, X_val_raw, X_test_raw, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute
-    )
-
-    if X_val_t is not None:
+    if X_val_raw is not None:
+        X_tr_t, X_val_t, X_te_t, preproc = fit_transform_splits(
+            X_train_raw, y_train, X_val_raw, X_test_raw, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute
+        )
         data_evo: Any = (X_tr_t, X_val_t)
         labels_evo: Any = (y_train, y_val)
     else:
         logger.info("No explicit validation CSV provided; using leak-free 3-fold inner Stratified CV on Train split.")
-        if pca or lda:
-            skf_in = StratifiedKFold(n_splits=min(3, int(np.bincount(y_train).min())), shuffle=True, random_state=seed)
-            data_evo, labels_evo = [], []
-            for itr, ival in skf_in.split(X_tr_t, y_train):
-                data_evo.append((X_tr_t[itr], X_tr_t[ival]))
-                labels_evo.append((y_train[itr], y_train[ival]))
-        else:
-            data_evo, labels_evo = _build_inner_folds(
-                X_train_raw, y_train, seed=seed, pca=False, lda=False, scaler_type=scaler_type, impute=impute, n_inner=3
-            )
+        data_evo, labels_evo, pca_comp, lda_comp = _build_inner_folds(
+            X_train_raw, y_train, seed=seed, pca=pca, lda=lda, scaler_type=scaler_type, impute=impute, n_inner=3
+        )
+        X_tr_t, _, X_te_t, preproc = fit_transform_splits(
+            X_train_raw,
+            y_train,
+            None,
+            X_test_raw,
+            pca=pca,
+            lda=lda,
+            scaler_type=scaler_type,
+            impute=impute,
+            pca_components=pca_comp,
+            lda_components=lda_comp,
+        )
 
     setup = Setup(
         POP_SIZE=pop_size,
         PENALTY_FACTOR=penalty,
         PATIENCE=patience,
+        MAX_WORKERS=workers,
+        EARLY_STOPPING_FOLDS=early_stopping_folds,
         RANDOM_SEED=seed,
         N_ROBUSTNESS_RUNS=robustness_runs,
         N_CLASSES=n_classes,

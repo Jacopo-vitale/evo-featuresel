@@ -6,28 +6,48 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 
-SURFACE_BG = "#0d1117"
-PANEL_BG = "#151b23"
-GRID_COLOR = "#2a3441"
-TEXT_COLOR = "#e6edf3"
-MUTED_TEXT = "#8b949e"
-CHAMPION_COLOR = "#f6c177"
-MEAN_COLOR = "#58a6ff"
-BAND_COLOR = "#58a6ff"
-ACCENT_GREEN = "#7ee787"
-ACCENT_PURPLE = "#d2a8ff"
-ACCENT_CORAL = "#ffa198"
-ACCENT_TEAL = "#56d4dd"
+THEMES = {
+    "dark": {
+        "surface": "#0b0f19",
+        "panel": "#131926",
+        "grid": "#273247",
+        "text": "#e6edf3",
+        "muted": "#8b949e",
+        "champion": "#f59e0b",
+        "mean": "#38bdf8",
+        "band": "#38bdf8",
+        "pareto_line": "#34d399",
+        "accent_teal": "#38bdf8",
+        "accent_purple": "#c084fc",
+        "star_edge": "#ffffff",
+    },
+    "light": {
+        "surface": "#f8fafc",
+        "panel": "#ffffff",
+        "grid": "#cbd5e1",
+        "text": "#0f172a",
+        "muted": "#475569",
+        "champion": "#d97706",
+        "mean": "#0284c7",
+        "band": "#0284c7",
+        "pareto_line": "#059669",
+        "accent_teal": "#0284c7",
+        "accent_purple": "#7c3aed",
+        "star_edge": "#0f172a",
+    },
+}
 
+# Okabe-Ito colorblind-safe categorical palette paired with distinct marker shapes
 MODEL_PALETTE = [
-    "#58a6ff",
-    "#7ee787",
-    "#d2a8ff",
-    "#56d4dd",
-    "#ffa657",
-    "#ff7b72",
-    "#e3b341",
+    "#0072B2",  # Blue
+    "#009E73",  # Bluish green
+    "#D55E00",  # Vermilion
+    "#CC79A7",  # Reddish purple
+    "#E69F00",  # Orange
+    "#56B4E9",  # Sky blue
+    "#F0E442",  # Yellow
 ]
+MODEL_MARKERS = ["o", "s", "^", "D", "v", "P", "X"]
 
 SHORT_MODEL_NAMES = {
     "RandomForestClassifier": "RandomForest",
@@ -44,18 +64,44 @@ def shorten_model_name(name: str) -> str:
     return SHORT_MODEL_NAMES.get(name, name.replace("Classifier", ""))
 
 
+def compute_pareto_frontier(points: list):
+    """Computes non-dominated (min n_features, max MCC) frontier sorted ascending by n_features."""
+    if not points:
+        return [], []
+    # For each unique feature count, keep highest MCC
+    best_by_k = {}
+    for n_sel, mcc_val, *_ in points:
+        k = int(n_sel)
+        m = float(mcc_val)
+        if k not in best_by_k or m > best_by_k[k]:
+            best_by_k[k] = m
+    fx, fy = [], []
+    running_max = float("-inf")
+    for k in sorted(best_by_k):
+        m = best_by_k[k]
+        if m > running_max:
+            running_max = m
+            fx.append(k)
+            fy.append(m)
+    return fx, fy
+
+
 class MplCanvas(FigureCanvasQTAgg):
     """
     Scientific EA Telemetry Canvas with three coordinated panels:
     1. Top Wide: Convergence Trajectory (Champion, Population Mean, +/-1 SD Spread Band)
-    2. Bottom Left: Live Pareto Front (Selected Features vs. MCC across current population)
+    2. Bottom Left: Live Pareto Front (Okabe-Ito shapes + non-dominated Pareto staircase)
     3. Bottom Right: Switchable Horizontal Bars (Model Survival | Top Features Consensus | Complexity)
     """
 
     def __init__(self, parent=None, width=9, height=7.5, dpi=100):
+        self.theme_name = "dark"
+        self.ui_scale = 1.0
         self.fig = Figure(figsize=(width, height), dpi=dpi)
-        self.fig.patch.set_facecolor(SURFACE_BG)
-        gs = self.fig.add_gridspec(2, 2, height_ratios=[1.15, 1.0], hspace=0.36, wspace=0.26, left=0.07, right=0.97, top=0.93, bottom=0.09)
+        self.fig.patch.set_facecolor(self._t["surface"])
+        gs = self.fig.add_gridspec(
+            2, 2, height_ratios=[1.15, 1.0], hspace=0.38, wspace=0.26, left=0.07, right=0.97, top=0.92, bottom=0.09
+        )
 
         self.ax_fitness = self.fig.add_subplot(gs[0, :])
         self.ax_pareto = self.fig.add_subplot(gs[1, 0])
@@ -63,23 +109,53 @@ class MplCanvas(FigureCanvasQTAgg):
 
         self.right_view_mode = "models"  # "models" | "features" | "complexity"
         self._last_stats = {}
+        self._last_conv = ([], [], [], None, "Fitness (Objective)", "Generation", None)
 
         super().__init__(self.fig)
         self.render_convergence([], [], [], [], metric_label="Fitness (Objective)")
         self.render_population({})
 
+    @property
+    def _t(self) -> dict:
+        return THEMES.get(self.theme_name, THEMES["dark"])
+
+    def set_theme(self, theme_name: str, ui_scale: float | None = None):
+        self.theme_name = "light" if theme_name == "light" else "dark"
+        if ui_scale is not None:
+            self.ui_scale = float(ui_scale)
+        self.fig.patch.set_facecolor(self._t["surface"])
+        self._rerender_all()
+
+    def _rerender_all(self):
+        steps, best_s, avg_s, std_s, m_lbl, x_lbl, subtitle = self._last_conv
+        self.render_convergence(steps, best_s, avg_s, std_s, metric_label=m_lbl, x_label=x_lbl, subtitle=subtitle, draw=False)
+        self.render_population(self._last_stats, draw=True)
+
+    def export_figure(self, path: str, publication_light: bool = True):
+        """Exports the 3-panel telemetry figure to PDF/SVG/PNG (300 DPI), optionally in clean light publication style."""
+        prev_theme = self.theme_name
+        try:
+            if publication_light and prev_theme != "light":
+                self.set_theme("light")
+            self.fig.savefig(path, dpi=300, bbox_inches="tight", facecolor=self.fig.get_facecolor())
+        finally:
+            if self.theme_name != prev_theme:
+                self.set_theme(prev_theme)
+
     def _style_axis(self, axis, title: str, xlabel: str = "", ylabel: str = "", grid: bool = True):
-        axis.set_facecolor(PANEL_BG)
-        axis.set_title(title, fontsize=10, fontweight="bold", color=TEXT_COLOR, loc="left", pad=8)
-        axis.set_xlabel(xlabel, color=MUTED_TEXT, fontsize=8.5)
-        axis.set_ylabel(ylabel, color=MUTED_TEXT, fontsize=8.5)
-        axis.tick_params(axis="both", colors=MUTED_TEXT, labelsize=8)
+        t = self._t
+        s = self.ui_scale
+        axis.set_facecolor(t["panel"])
+        axis.set_title(title, fontsize=10 * s, fontweight="bold", color=t["text"], loc="left", pad=8)
+        axis.set_xlabel(xlabel, color=t["muted"], fontsize=8.5 * s)
+        axis.set_ylabel(ylabel, color=t["muted"], fontsize=8.5 * s)
+        axis.tick_params(axis="both", colors=t["muted"], labelsize=8 * s)
         axis.spines["top"].set_visible(False)
         axis.spines["right"].set_visible(False)
-        axis.spines["left"].set_color(GRID_COLOR)
-        axis.spines["bottom"].set_color(GRID_COLOR)
+        axis.spines["left"].set_color(t["grid"])
+        axis.spines["bottom"].set_color(t["grid"])
         if grid:
-            axis.grid(True, linestyle="--", linewidth=0.7, alpha=0.45, color=GRID_COLOR)
+            axis.grid(True, linestyle="--", linewidth=0.7, alpha=0.45, color=t["grid"])
 
     def _draw_empty_hint(self, axis, message: str):
         axis.text(
@@ -89,8 +165,8 @@ class MplCanvas(FigureCanvasQTAgg):
             transform=axis.transAxes,
             ha="center",
             va="center",
-            color=MUTED_TEXT,
-            fontsize=9,
+            color=self._t["muted"],
+            fontsize=9 * self.ui_scale,
             style="italic",
         )
 
@@ -106,23 +182,25 @@ class MplCanvas(FigureCanvasQTAgg):
         std_series: list | None = None,
         metric_label: str = "Fitness (Objective)",
         x_label: str = "Generation",
+        subtitle: str | None = None,
+        draw: bool = True,
     ):
+        self._last_conv = (list(steps), list(best_series), list(avg_series), list(std_series) if std_series else None, metric_label, x_label, subtitle)
+        t = self._t
         self.ax_fitness.clear()
-        self._style_axis(
-            self.ax_fitness,
-            f"Evolutionary Convergence — {metric_label}",
-            xlabel=x_label,
-            ylabel=metric_label,
-            grid=True,
-        )
+        title = f"Evolutionary Convergence — {metric_label}"
+        if subtitle:
+            title += f"  ({subtitle})"
+        self._style_axis(self.ax_fitness, title, xlabel=x_label, ylabel=metric_label, grid=True)
 
         if not steps or not best_series:
             self._draw_empty_hint(
                 self.ax_fitness,
-                "Press 'Run Evolution' to stream live generation telemetry.\n"
+                "Press 'Run Evolution' (or Load Demo Dataset) to stream live generation telemetry.\n"
                 "Tracks Champion trajectory, population mean, and genetic spread (+/-1 SD).",
             )
-            self.draw_idle()
+            if draw:
+                self.draw_idle()
             return
 
         x = np.asarray(steps, dtype=np.float64)
@@ -133,13 +211,13 @@ class MplCanvas(FigureCanvasQTAgg):
             std = np.asarray(std_series, dtype=np.float64)
             lo = avg - std
             hi = np.minimum(best, avg + std)
-            self.ax_fitness.fill_between(x, lo, hi, color=BAND_COLOR, alpha=0.14, label="Pop Spread (+/-1 SD)")
+            self.ax_fitness.fill_between(x, lo, hi, color=t["band"], alpha=0.14, label="Pop Spread (+/-1 SD)")
 
         self.ax_fitness.plot(
             x,
             best,
             "o-",
-            color=CHAMPION_COLOR,
+            color=t["champion"],
             linewidth=2.2,
             markersize=4.5,
             label=f"Champion ({best[-1]:.4f})",
@@ -149,15 +227,14 @@ class MplCanvas(FigureCanvasQTAgg):
             x,
             avg,
             "--",
-            color=MEAN_COLOR,
+            color=t["mean"],
             linewidth=1.6,
             alpha=0.9,
             label=f"Pop Mean ({avg[-1]:.4f})",
             zorder=3,
         )
 
-        # Highlight latest champion point
-        self.ax_fitness.scatter([x[-1]], [best[-1]], s=55, color=CHAMPION_COLOR, edgecolors="#ffffff", linewidths=1.0, zorder=5)
+        self.ax_fitness.scatter([x[-1]], [best[-1]], s=55, color=t["champion"], edgecolors=t["star_edge"], linewidths=1.0, zorder=5)
 
         self.ax_fitness.xaxis.set_major_locator(MaxNLocator(integer=True))
         all_vals = np.concatenate([best, avg])
@@ -165,25 +242,28 @@ class MplCanvas(FigureCanvasQTAgg):
         pad = 0.08 * (vmax - vmin) if vmax > vmin else 0.05
         self.ax_fitness.set_ylim(vmin - pad, vmax + pad)
 
-        leg = self.ax_fitness.legend(loc="lower right", fontsize=8, frameon=True)
-        leg.get_frame().set_facecolor(SURFACE_BG)
-        leg.get_frame().set_edgecolor(GRID_COLOR)
+        leg = self.ax_fitness.legend(loc="lower right", fontsize=8 * self.ui_scale, frameon=True)
+        leg.get_frame().set_facecolor(t["surface"])
+        leg.get_frame().set_edgecolor(t["grid"])
         for txt in leg.get_texts():
-            txt.set_color(TEXT_COLOR)
+            txt.set_color(t["text"])
 
-        self.draw_idle()
+        if draw:
+            self.draw_idle()
 
-    def render_population(self, stats: dict):
+    def render_population(self, stats: dict, draw: bool = True):
         self._last_stats = stats or {}
         self._render_pareto_panel(self._last_stats)
         self._render_right_panel(self._last_stats)
-        self.draw_idle()
+        if draw:
+            self.draw_idle()
 
     def _render_pareto_panel(self, stats: dict):
+        t = self._t
         self.ax_pareto.clear()
         self._style_axis(
             self.ax_pareto,
-            "Sparsity vs. Quality (Current Population)",
+            "Sparsity vs. Quality (Pareto Frontier)",
             xlabel="Selected Features",
             ylabel="Validation MCC",
             grid=True,
@@ -203,7 +283,23 @@ class MplCanvas(FigureCanvasQTAgg):
 
         for i, (m_short, (xs, ys)) in enumerate(sorted(by_model.items())):
             color = MODEL_PALETTE[i % len(MODEL_PALETTE)]
-            self.ax_pareto.scatter(xs, ys, s=30, alpha=0.78, color=color, edgecolors="none", label=m_short, zorder=3)
+            marker = MODEL_MARKERS[i % len(MODEL_MARKERS)]
+            self.ax_pareto.scatter(xs, ys, s=34, alpha=0.80, color=color, marker=marker, edgecolors="none", label=m_short, zorder=3)
+
+        # Overlay non-dominated Pareto staircase
+        pf_x, pf_y = compute_pareto_frontier(points)
+        if len(pf_x) >= 2:
+            self.ax_pareto.step(
+                pf_x,
+                pf_y,
+                where="post",
+                color=t["pareto_line"],
+                linewidth=1.6,
+                linestyle="-",
+                alpha=0.88,
+                label="Pareto Front",
+                zorder=4,
+            )
 
         champ = stats.get("champion")
         if champ:
@@ -213,9 +309,9 @@ class MplCanvas(FigureCanvasQTAgg):
                 [cx],
                 [cy],
                 marker="*",
-                s=160,
-                color=CHAMPION_COLOR,
-                edgecolors="#ffffff",
+                s=170,
+                color=t["champion"],
+                edgecolors=t["star_edge"],
                 linewidths=0.9,
                 label="Champion",
                 zorder=6,
@@ -223,16 +319,18 @@ class MplCanvas(FigureCanvasQTAgg):
 
         avg_feat = stats.get("avg_features")
         if avg_feat is not None:
-            self.ax_pareto.axvline(avg_feat, color=MUTED_TEXT, linestyle=":", linewidth=1.1, alpha=0.8)
+            self.ax_pareto.axvline(avg_feat, color=t["muted"], linestyle=":", linewidth=1.1, alpha=0.8)
 
         self.ax_pareto.xaxis.set_major_locator(MaxNLocator(integer=True))
-        leg = self.ax_pareto.legend(loc="lower right", fontsize=7.5, frameon=True, ncol=2)
-        leg.get_frame().set_facecolor(SURFACE_BG)
-        leg.get_frame().set_edgecolor(GRID_COLOR)
+        leg = self.ax_pareto.legend(loc="lower right", fontsize=7.5 * self.ui_scale, frameon=True, ncol=2)
+        leg.get_frame().set_facecolor(t["surface"])
+        leg.get_frame().set_edgecolor(t["grid"])
         for txt in leg.get_texts():
-            txt.set_color(TEXT_COLOR)
+            txt.set_color(t["text"])
 
     def _render_right_panel(self, stats: dict):
+        t = self._t
+        s = self.ui_scale
         self.ax_right.clear()
         mode = self.right_view_mode
 
@@ -252,18 +350,18 @@ class MplCanvas(FigureCanvasQTAgg):
             labels = [str(it[0])[:18] for it in items]
             pcts = [float(it[1]) for it in items]
             y_pos = np.arange(len(labels))
-            bars = self.ax_right.barh(y_pos, pcts, color=ACCENT_TEAL, alpha=0.85, height=0.62)
+            bars = self.ax_right.barh(y_pos, pcts, color=t["accent_teal"], alpha=0.85, height=0.62)
             self.ax_right.set_yticks(y_pos)
-            self.ax_right.set_yticklabels(labels, fontsize=8, color=TEXT_COLOR)
-            self.ax_right.set_xlim(0, 112)
+            self.ax_right.set_yticklabels(labels, fontsize=8 * s, color=t["text"])
+            self.ax_right.set_xlim(0, 114)
             for bar, pct in zip(bars, pcts):
                 self.ax_right.text(
                     bar.get_width() + 1.5,
                     bar.get_y() + bar.get_height() / 2.0,
                     f"{pct:.0f}%",
                     va="center",
-                    fontsize=7.5,
-                    color=TEXT_COLOR,
+                    fontsize=7.5 * s,
+                    color=t["text"],
                 )
             return
 
@@ -281,23 +379,23 @@ class MplCanvas(FigureCanvasQTAgg):
                 return
             unique_span = max(1, max(dist) - min(dist) + 1)
             bins = min(20, max(5, unique_span))
-            self.ax_right.hist(dist, bins=bins, color=ACCENT_PURPLE, edgecolor=SURFACE_BG, alpha=0.85)
+            self.ax_right.hist(dist, bins=bins, color=t["accent_purple"], edgecolor=t["surface"], alpha=0.85)
             avg_c = float(np.mean(dist))
-            self.ax_right.axvline(avg_c, color=MEAN_COLOR, linestyle="--", linewidth=1.4, label=f"Mean ({avg_c:.1f})")
+            self.ax_right.axvline(avg_c, color=t["mean"], linestyle="--", linewidth=1.4, label=f"Mean ({avg_c:.1f})")
             champ = stats.get("champion")
             if champ:
                 self.ax_right.axvline(
                     champ.get("n_selected", 0),
-                    color=CHAMPION_COLOR,
+                    color=t["champion"],
                     linestyle="-",
                     linewidth=1.6,
                     label=f"Champ ({champ.get('n_selected', 0)})",
                 )
-            leg = self.ax_right.legend(loc="upper right", fontsize=7.5, frameon=True)
-            leg.get_frame().set_facecolor(SURFACE_BG)
-            leg.get_frame().set_edgecolor(GRID_COLOR)
+            leg = self.ax_right.legend(loc="upper right", fontsize=7.5 * s, frameon=True)
+            leg.get_frame().set_facecolor(t["surface"])
+            leg.get_frame().set_edgecolor(t["grid"])
             for txt in leg.get_texts():
-                txt.set_color(TEXT_COLOR)
+                txt.set_color(t["text"])
             return
 
         # Default: "models" — Clean Horizontal Bar Chart of Competing Classifiers
@@ -322,14 +420,14 @@ class MplCanvas(FigureCanvasQTAgg):
         ]
         counts = [int(v) for _, v in sorted_items]
         colors = [
-            CHAMPION_COLOR if k == champ_model else MODEL_PALETTE[i % len(MODEL_PALETTE)]
+            t["champion"] if k == champ_model else MODEL_PALETTE[i % len(MODEL_PALETTE)]
             for i, (k, _) in enumerate(sorted_items)
         ]
 
         y_pos = np.arange(len(labels))
         bars = self.ax_right.barh(y_pos, counts, color=colors, alpha=0.88, height=0.58)
         self.ax_right.set_yticks(y_pos)
-        self.ax_right.set_yticklabels(labels, fontsize=8.5, color=TEXT_COLOR)
+        self.ax_right.set_yticklabels(labels, fontsize=8.5 * s, color=t["text"])
         max_c = max(counts) if counts else 1
         self.ax_right.set_xlim(0, max_c * 1.28 + 0.5)
         self.ax_right.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -341,8 +439,8 @@ class MplCanvas(FigureCanvasQTAgg):
                 bar.get_y() + bar.get_height() / 2.0,
                 f"{cnt} ({pct:.0f}%)",
                 va="center",
-                fontsize=8,
-                color=TEXT_COLOR,
+                fontsize=8 * s,
+                color=t["text"],
             )
 
     # --- Backward-compatibility wrappers ---

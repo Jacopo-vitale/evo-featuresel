@@ -1,71 +1,17 @@
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QThread, Signal
 
-from evo.population import Population
-from evo.runner import Runner, compute_population_stats
-from evo.utils import Setup, get_default_individual_config
-
 logger = logging.getLogger("evo.gui.worker")
-
-
-def get_population_stats(population, bits) -> Dict[str, Any]:
-    return compute_population_stats(population, bits)
-
-
-def run_single_fold(args) -> Dict[str, Any]:
-    """Runs a single fold using the unified Runner engine."""
-    fold_k, X_train, y_train, X_val, y_val, params = args
-    save_artifacts = bool(params.get("save_artifacts", False))
-
-    setup = Setup(
-        POP_SIZE=int(params.get("pop_size", 50)),
-        PENALTY_FACTOR=float(params.get("penalty_factor", 0.01)),
-        PATIENCE=int(params.get("patience", 300)),
-        RANDOM_SEED=int(params.get("seed", 42)) + int(fold_k),
-        ALLOW_UNSAFE_CODE=bool(params.get("allow_unsafe_code", False)),
-        DESCRIPTION=params.get("description", "Evolutionary Feature Selection Experiment"),
-        INDIVIDUAL_CONFIG=params.get("individual_config") or get_default_individual_config(),
-        FITNESS_CODE=params.get("fitness_code") or None,
-        METADATA=dict(params),
-        project_prefix=f"{params.get('project_prefix', 'gui_exp_')}fold_{fold_k + 1}_",
-        experiment_folder=params.get("experiment_folder", "experiment"),
-        use_timestamp=bool(params.get("use_timestamp", True)),
-    )
-    setup.BITS = {"features": X_train.shape[1]}
-    setup.calculate_filament_len()
-    setup.DATA = (X_train, X_val)
-    setup.LABELS = (y_train, y_val)
-
-    pop = Population(setup=setup)
-    runner = Runner(setup=setup, population=pop, write_log_file=save_artifacts)
-    runner.run(
-        generations=int(params.get("generations", 10)),
-        alpha=float(params.get("alpha", 0.5)),
-        save_artifacts=save_artifacts,
-    )
-    best = pop.best_individual
-    stats = compute_population_stats(pop.population, setup.BITS)
-    return {
-        "fold": fold_k,
-        "fitness": best.fitness,
-        "mcc": best.mcc,
-        "acc": best.acc,
-        "f1": best.f1,
-        "prec": best.prec,
-        "recall": best.recall,
-        "model_type": best.model_name,
-        "features_count": int(best.radiomics.sum()) if best.radiomics is not None else 0,
-        "radiomics": best.radiomics,
-        "stats": stats,
-    }
 
 
 def _kill_process_tree(proc: subprocess.Popen):
@@ -80,7 +26,7 @@ def _kill_process_tree(proc: subprocess.Popen):
                 timeout=3,
             )
         else:
-            proc.kill()
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except Exception:
         try:
             proc.kill()
@@ -99,19 +45,40 @@ class EvolutionWorker(QThread):
         super().__init__()
         self.params = params
         self.is_running = True
-        self._proc: subprocess.Popen | None = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._stderr_lines: List[str] = []
 
     def stop(self):
+        """Cooperatively stops the CLI subprocess without blocking the Qt main UI thread."""
         self.is_running = False
         proc = self._proc
-        if proc is not None and proc.poll() is None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.write("STOP\n")
+                proc.stdin.flush()
+        except Exception:
+            pass
+
+        def _escalate_kill(p: subprocess.Popen):
             try:
-                if proc.stdin:
-                    proc.stdin.write("STOP\n")
-                    proc.stdin.flush()
-                proc.wait(timeout=0.8)
+                p.wait(timeout=3.0)
             except Exception:
-                _kill_process_tree(proc)
+                _kill_process_tree(p)
+
+        threading.Thread(target=_escalate_kill, args=(proc,), daemon=True).start()
+
+    def _drain_stderr(self, stream):
+        try:
+            for line in stream:
+                txt = line.rstrip()
+                if txt:
+                    self._stderr_lines.append(txt)
+                    if len(self._stderr_lines) > 200:
+                        self._stderr_lines.pop(0)
+        except Exception:
+            pass
 
     def run(self):
         cfg_file = None
@@ -120,17 +87,29 @@ class EvolutionWorker(QThread):
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self.params, f, indent=2)
 
-            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "bufsize": 1,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            else:
+                popen_kwargs["start_new_session"] = True
+
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "evo.cli", "--config", cfg_file, "--jsonl", "--watch-stdin"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                bufsize=1,
-                creationflags=creationflags,
+                **popen_kwargs,
             )
+
+            # Drain stderr concurrently so verbose warnings never fill the 64 KB OS pipe buffer and deadlock
+            stderr_thread = None
+            if self._proc.stderr is not None:
+                stderr_thread = threading.Thread(target=self._drain_stderr, args=(self._proc.stderr,), daemon=True)
+                stderr_thread.start()
 
             assert self._proc.stdout is not None
             for raw_line in self._proc.stdout:
@@ -161,9 +140,11 @@ class EvolutionWorker(QThread):
                     logger.error(evt.get("traceback") or evt.get("message", "CLI error"))
                     self.error.emit(evt.get("message", "Unknown CLI error"))
 
-            rc = self._proc.wait(timeout=2)
+            rc = self._proc.wait(timeout=3.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
             if rc not in (0, 130) and self.is_running:
-                stderr_txt = self._proc.stderr.read().strip() if self._proc.stderr else ""
+                stderr_txt = "\n".join(self._stderr_lines).strip()
                 if stderr_txt:
                     logger.error(stderr_txt)
                     self.error.emit(stderr_txt.splitlines()[-1])

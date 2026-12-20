@@ -81,13 +81,27 @@ _SAFE_CMPOPS = {
     ast.Eq: operator.eq,
     ast.NotEq: operator.ne,
 }
+def _safe_round(x: float, n: int = 0) -> float:
+    xf = float(x)
+    if not math.isfinite(xf):
+        raise UnsafeFitnessError(f"Cannot round non-finite value ({xf}).")
+    return float(round(xf, int(n)))
+
+
+def _safe_int(x: float) -> float:
+    xf = float(x)
+    if not math.isfinite(xf):
+        raise UnsafeFitnessError(f"Cannot convert non-finite value ({xf}) to int.")
+    return float(int(xf))
+
+
 _SAFE_FUNCS: Dict[str, Callable[..., float]] = {
     "min": lambda *args: float(min(float(a) for a in args)),
     "max": lambda *args: float(max(float(a) for a in args)),
     "abs": lambda x: float(abs(float(x))),
-    "round": lambda x, n=0: float(round(float(x), int(n))),
+    "round": _safe_round,
     "float": lambda x: float(x),
-    "int": lambda x: float(int(float(x))),
+    "int": _safe_int,
     "sqrt": lambda x: float(math.sqrt(float(x))),
     "log": lambda x: float(math.log(float(x))),
     "log10": lambda x: float(math.log10(float(x))),
@@ -368,12 +382,17 @@ def compile_safe_fitness(code: str) -> Callable[..., float]:
             raise UnsafeFitnessError("Function definition must be named `custom_fitness`.")
         if fdef.decorator_list:
             raise UnsafeFitnessError("Decorators are not allowed on `custom_fitness`.")
+        if fdef.args.vararg or fdef.args.kwarg or fdef.args.kwonlyargs:
+            raise UnsafeFitnessError("`*args`, `**kwargs`, and keyword-only parameters are not allowed in `custom_fitness`.")
         param_aliases = [arg.arg for arg in fdef.args.args]
+        for pname in param_aliases:
+            if pname.startswith("_") or pname in _SAFE_FUNCS:
+                raise UnsafeFitnessError(f"Invalid parameter name '{pname}' in `custom_fitness`.")
         body_stmts = fdef.body
         _validate_stmt_block(body_stmts, allow_return=True)
     else:
         body_stmts = tree.body
-        _validate_stmt_block(body_stmts, allow_return=True)
+        _validate_stmt_block(body_stmts, allow_return=False)
 
     def custom_fitness(y_true, y_pred, n_total, n_selected, metrics: Dict[str, Any]) -> float:
         env: Dict[str, Any] = dict(metrics)
@@ -386,10 +405,9 @@ def compile_safe_fitness(code: str) -> Callable[..., float]:
         env.setdefault("penalty_factor", float(metrics.get("penalty_factor", 0.01)))
 
         # Bind positional parameter names if user wrote `def custom_fitness(yt, yp, n_tot, n_sel, m):`
-        if len(param_aliases) >= 5:
-            env[param_aliases[2]] = float(n_total)
-            env[param_aliases[3]] = float(n_selected)
-            env[param_aliases[4]] = metrics
+        pos_values = (y_true, y_pred, float(n_total), float(n_selected), metrics)
+        for idx, pname in enumerate(param_aliases[: len(pos_values)]):
+            env[pname] = pos_values[idx]
 
         _, result = _exec_stmts(body_stmts, env)
         if result is None:
@@ -418,6 +436,7 @@ def validate_fitness_code(code: Optional[str], penalty_factor: float = 0.01) -> 
         "perfect_score": build_metrics_context(1.0, 1.0, 1.0, 1.0, 1.0, [[50, 0], [0, 50]], 100, 5, penalty_factor, 2),
         "zero_positive_preds": build_metrics_context(0.0, 0.50, 0.0, 0.0, 0.0, [[50, 0], [50, 0]], 100, 1, penalty_factor, 2),
         "all_positive_preds": build_metrics_context(0.0, 0.50, 0.6667, 0.50, 1.0, [[0, 50], [0, 50]], 100, 100, penalty_factor, 2),
+        "negative_mcc": build_metrics_context(-0.35, 0.32, 0.30, 0.31, 0.29, [[18, 32], [36, 14]], 100, 25, penalty_factor, 2),
         "multiclass_3way": build_metrics_context(0.65, 0.78, 0.77, 0.78, 0.77, [[25, 3, 2], [4, 22, 4], [2, 3, 25]], 50, 10, penalty_factor, 3),
     }
 

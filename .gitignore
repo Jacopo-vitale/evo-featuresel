@@ -165,7 +165,6 @@ cython_debug/
 
 experiment*
 *.csv
+!.agents/skills/**/*.csv
+evo/core.c
 paper/
-#.vscode/
-#qt-cython-expert/
-#GEMINI.md

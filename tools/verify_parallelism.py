@@ -1,54 +1,46 @@
+import os
+import sys
 import time
 import numpy as np
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
-from evo.individual import Individual
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from sklearn.datasets import make_classification
+from evo.population import Population
 from evo.utils import Setup, get_max_workers
-import os
 
-def mock_fitness_eval(individual, data, labels):
-    # Simulate CPU-bound work that might or might not release the GIL
-    # In reality, this would be model.fit()
-    start = time.time()
-    while time.time() - start < 0.1: # 100ms of work
-        _ = 2**1000
-    return 0.5
 
-def task_module(args):
-    genes, filament_len, bits, folder, seed, data, labels = args
-    ind = Individual(filament_len, genes, bits, folder, seed)
-    mock_fitness_eval(ind, data, labels)
-    return ind
+def bench_workers(n_workers: int, X_tr, y_tr, X_va, y_va, pop_size: int = 24) -> float:
+    setup = Setup(
+        POP_SIZE=pop_size,
+        MAX_WORKERS=n_workers,
+        RANDOM_SEED=42,
+        use_timestamp=False,
+    )
+    setup.BITS = {"features": X_tr.shape[1]}
+    setup.calculate_filament_len()
+    setup.DATA = (X_tr, X_va)
+    setup.LABELS = (y_tr, y_va)
 
-def run_test(executor_class, pop_size, data, labels, bits, filament_len):
-    all_genes = [np.random.choice([0, 1], size=filament_len).astype(np.int8) for _ in range(pop_size)]
-    task_args = [(g, filament_len, bits, ".", 42, data, labels) for g in all_genes]
+    t0 = time.perf_counter()
+    with Population(setup=setup) as pop:
+        pop.init_population()
+        pop.crossover()
+        pop.mutation(0, 5)
+        pop.replace()
+    return time.perf_counter() - t0
 
-    start = time.time()
-    if executor_class is None:
-        results = [task_module(arg) for arg in task_args]
-    else:
-        with executor_class(max_workers=get_max_workers()) as executor:
-            results = list(executor.map(task_module, task_args))
-    return time.time() - start
 
 if __name__ == "__main__":
-    POP_SIZE = 20
-    BITS = {'features': 100, 'model_selection': 2, 'model_params': 11}
-    FILAMENT_LEN = sum(BITS.values())
-    DATA = (np.random.randn(100, 100), np.random.randn(20, 100))
-    LABELS = (np.random.randint(0, 2, 100), np.random.randint(0, 2, 20))
+    X, y = make_classification(n_samples=300, n_features=30, n_informative=8, random_state=42)
+    X_tr, y_tr = X[:220], y[:220]
+    X_va, y_va = X[220:], y[220:]
 
-    print(f"Checking parallelism for POP_SIZE={POP_SIZE}...")
-    
-    t_seq = run_test(None, POP_SIZE, DATA, LABELS, BITS, FILAMENT_LEN)
-    print(f"Sequential: {t_seq:.4f}s")
-    
-    t_thread = run_test(ThreadPoolExecutor, POP_SIZE, DATA, LABELS, BITS, FILAMENT_LEN)
-    print(f"ThreadPool: {t_thread:.4f}s (Speedup: {t_seq/t_thread:.2f}x)")
-    
-    # ProcessPool might fail if things aren't pickleable, but Individual should be okay
-    try:
-        t_proc = run_test(ProcessPoolExecutor, POP_SIZE, DATA, LABELS, BITS, FILAMENT_LEN)
-        print(f"ProcessPool: {t_proc:.4f}s (Speedup: {t_seq/t_proc:.2f}x)")
-    except Exception as e:
-        print(f"ProcessPool failed: {e}")
+    w_max = get_max_workers()
+    print(f"Benchmarking real Population SharedMemory + pebble.ProcessPool (1 vs {w_max} workers)...")
+    t_seq = bench_workers(1, X_tr, y_tr, X_va, y_va)
+    print(f"  1 worker : {t_seq:.3f}s")
+    t_par = bench_workers(w_max, X_tr, y_tr, X_va, y_va)
+    print(f"  {w_max} workers: {t_par:.3f}s (Speedup: {t_seq / max(1e-9, t_par):.2f}x)")

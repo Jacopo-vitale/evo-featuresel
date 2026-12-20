@@ -1,12 +1,13 @@
-import importlib
+import functools
 import logging
+import math
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from evo.fitness import UnsafeFitnessError, build_metrics_context, compile_safe_fitness
-from evo.models_registry import is_trusted_import_path
+from evo.models_registry import resolve_estimator_class
 from evo.utils import (
     evo_core,
     get_default_individual_config,
@@ -22,8 +23,12 @@ fast_classification_metrics = evo_core.fast_classification_metrics
 
 logger = logging.getLogger("evo.individual")
 
-_MODEL_CACHE: Dict[str, Tuple[Any, bool, bool]] = {}
-_FITNESS_FUNC_CACHE: Dict[int, Any] = {}
+_MODEL_CACHE: Dict[Tuple[str, bool], Tuple[Any, bool, bool]] = {}
+
+
+@functools.lru_cache(maxsize=64)
+def _get_compiled_fitness(code: str):
+    return compile_safe_fitness(code)
 
 
 class BaseIndividual(ABC):
@@ -32,7 +37,9 @@ class BaseIndividual(ABC):
         self.filament_len: int = filament_len
         self.genes: np.ndarray = genes
         self.project_folder = project_folder
-        self._fitness: float = -1.0
+        self._fitness: float = float("-inf")
+        self.evaluated: bool = False
+        self.pruned: bool = False
 
     @abstractmethod
     def fitness_eval(self, DATA: Any, LABELS: Any) -> float:
@@ -62,12 +69,21 @@ class Individual(BaseIndividual):
         enabled_models: Optional[list] = None,
         fitness_code: Optional[str] = None,
         n_classes: int = 2,
-        allow_unsafe_code: bool = True,
+        allow_unsafe_code: bool = False,
+        packed: Optional[bool] = None,
     ) -> None:
         genes_arr = np.asarray(genes)
         expected_packed_len = (filament_len + 7) // 8
-        if genes_arr.dtype != np.uint8 or len(genes_arr) == filament_len > expected_packed_len:
+        if packed is False:
             genes_arr = pack_bits(genes_arr.astype(np.int8))
+        elif packed is None:
+            needs_pack = (
+                genes_arr.dtype != np.uint8
+                or len(genes_arr) != expected_packed_len
+                or (filament_len == 1 and len(genes_arr) == 1 and int(genes_arr[0]) == 1)
+            )
+            if needs_pack:
+                genes_arr = pack_bits(genes_arr.astype(np.int8))
 
         super().__init__(filament_len, genes_arr, project_folder)
 
@@ -87,7 +103,9 @@ class Individual(BaseIndividual):
         self.model_param = None
 
         self.preds = None
-        self._fitness = -1.0
+        self._fitness = float("-inf")
+        self.evaluated = False
+        self.pruned = False
         self.mcc = None
         self.acc = None
         self.f1 = None
@@ -96,9 +114,21 @@ class Individual(BaseIndividual):
         self.cm = None
 
     @property
+    def selected_features(self) -> Optional[np.ndarray]:
+        """Boolean mask of selected features (preferred alias for legacy `radiomics`)."""
+        self.ensure_phenotype()
+        return self.radiomics
+
+    @property
     def feature_mask(self) -> Optional[np.ndarray]:
         self.ensure_phenotype()
         return self.radiomics
+
+    def canonical_phenotype_key(self) -> Tuple[bytes, int, Tuple[Tuple[str, Any], ...]]:
+        """Returns a hashable canonical key deduplicating unused/aliased hyperparameter bits."""
+        self.ensure_phenotype()
+        params_key = tuple(sorted((str(k), v) for k, v in (self.model_param or {}).items()))
+        return (self.radiomics_packed.tobytes(), int(self.model_sel or 0), params_key)
 
     @property
     def model_name(self) -> str:
@@ -116,28 +146,21 @@ class Individual(BaseIndividual):
         self.radiomics_packed, self.model_sel, self.model_param = self.to_phenotype()
         self.radiomics = unpack_bits(self.radiomics_packed, self.bits["features"]).astype(bool)
 
-    def _instantiate_estimator(self):
+    def _instantiate_estimator(self, n_train_samples: Optional[int] = None):
         self.ensure_phenotype()
         if self.enabled_models and self.model_sel < len(self.enabled_models):
             model_info = self.enabled_models[self.model_sel]
             import_path = model_info.get("import_path")
             if not import_path:
                 raise ValueError(f"Model {model_info.get('name')} has no import_path defined.")
-            if not is_trusted_import_path(import_path, allow_unsafe=self.allow_unsafe_code):
-                raise ValueError(
-                    f"Untrusted model import_path '{import_path}'. Enable allow_unsafe_code to load custom modules."
-                )
-
-            if import_path in _MODEL_CACHE:
-                model_class, supports_rs, supports_n_jobs = _MODEL_CACHE[import_path]
+            cache_key = (import_path, self.allow_unsafe_code)
+            if cache_key in _MODEL_CACHE:
+                model_class, supports_rs, supports_n_jobs = _MODEL_CACHE[cache_key]
             else:
-                module_name, class_name = import_path.rsplit(".", 1)
-                module = importlib.import_module(module_name)
-                model_class = getattr(module, class_name)
-                params = model_class().get_params()
-                supports_rs = "random_state" in params
-                supports_n_jobs = "n_jobs" in params
-                _MODEL_CACHE[import_path] = (model_class, supports_rs, supports_n_jobs)
+                model_class, supports_rs, supports_n_jobs = resolve_estimator_class(
+                    import_path, allow_unsafe=self.allow_unsafe_code
+                )
+                _MODEL_CACHE[cache_key] = (model_class, supports_rs, supports_n_jobs)
 
             kwargs = {}
             if supports_rs:
@@ -145,7 +168,6 @@ class Individual(BaseIndividual):
             if supports_n_jobs:
                 kwargs["n_jobs"] = 1
             if model_class.__name__ == "SVC" and (not self.model_param or "max_iter" not in self.model_param):
-                # ponytail: bound libsvm SMO iterations so extreme C=1e7 + high-degree poly on noisy subsets cannot stall workers
                 kwargs["max_iter"] = 10000
             est = model_class(**kwargs)
         else:
@@ -154,7 +176,10 @@ class Individual(BaseIndividual):
             est = RandomForestClassifier(random_state=self.random_state, n_jobs=1)
 
         if self.model_param:
-            est.set_params(**self.model_param)
+            params = dict(self.model_param)
+            if n_train_samples is not None and "n_neighbors" in params:
+                params["n_neighbors"] = max(1, min(int(params["n_neighbors"]), int(n_train_samples)))
+            est.set_params(**params)
         return est
 
     def _compute_fitness_score(
@@ -169,26 +194,29 @@ class Individual(BaseIndividual):
         if not self.fitness_code:
             return default_score
 
-        code_hash = hash(self.fitness_code)
-        if code_hash in _FITNESS_FUNC_CACHE:
-            custom_func = _FITNESS_FUNC_CACHE[code_hash]
-        else:
-            custom_func = compile_safe_fitness(self.fitness_code)
-            _FITNESS_FUNC_CACHE[code_hash] = custom_func
+        custom_func = _get_compiled_fitness(self.fitness_code)
 
         try:
             score = float(custom_func(y_true, y_pred, n_features, n_selected, metrics_dict))
-            return score if np.isfinite(score) else -1.0
+            return score if math.isfinite(score) else float("-inf")
         except ZeroDivisionError as e:
-            logger.warning(f"Fitness division by zero on candidate ({e}); assigning -1.0.")
-            return -1.0
+            logger.warning(f"Fitness division by zero on candidate ({e}); marking failed.")
+            return float("-inf")
         except UnsafeFitnessError:
             raise
         except Exception as e:
-            logger.error(f"Custom fitness runtime error: {e}; assigning -1.0.")
-            return -1.0
+            logger.error(f"Custom fitness runtime error: {e}; marking failed.")
+            return float("-inf")
 
-    def fitness_eval(self, DATA: Any, LABELS: Any, keep_model: bool = True) -> float:
+    def fitness_eval(
+        self,
+        DATA: Any,
+        LABELS: Any,
+        keep_model: bool = True,
+        cutoff: Optional[float] = None,
+        early_stopping_folds: bool = True,
+    ) -> float:
+        self.pruned = False
         if not np.any(self.genes):
             self._set_failed()
             return self._fitness
@@ -201,6 +229,7 @@ class Individual(BaseIndividual):
                 return self._fitness
 
             n_features = int(self.bits["features"])
+            feat_penalty = self.penalty_factor * (n_selected / max(1, n_features))
 
             # Support either a list of leak-free inner-CV fold pairs [(X_tr, X_val), ...] or a single (X_tr, X_val) tuple
             if isinstance(DATA, list):
@@ -208,9 +237,17 @@ class Individual(BaseIndividual):
                 cm_sum = None
                 all_y, all_p = [], []
                 inferred_k = self.n_classes
-                for (X_tr, X_val), (y_tr, y_val) in zip(DATA, LABELS):
+                n_folds = len(DATA)
+                can_race = (
+                    early_stopping_folds
+                    and n_folds >= 2
+                    and not self.fitness_code
+                    and cutoff is not None
+                    and math.isfinite(cutoff)
+                )
+                for fold_idx, ((X_tr, X_val), (y_tr, y_val)) in enumerate(zip(DATA, LABELS)):
                     inferred_k = max(inferred_k, int(np.max(y_tr)) + 1, int(np.max(y_val)) + 1)
-                    est = self._instantiate_estimator()
+                    est = self._instantiate_estimator(n_train_samples=len(y_tr))
                     est.fit(X_tr[:, self.radiomics], y_tr)
                     p = est.predict(X_val[:, self.radiomics])
                     yt_f = np.asarray(y_val, dtype=np.int64)
@@ -226,6 +263,25 @@ class Individual(BaseIndividual):
                     all_y.append(yt_f)
                     all_p.append(yp_f)
 
+                    # Exact mathematical upper bound: remaining folds can achieve at most MCC = 1.0
+                    if can_race and fold_idx < n_folds - 1:
+                        remaining = n_folds - (fold_idx + 1)
+                        max_possible_mcc = (sum(mccs) + remaining * 1.0) / n_folds
+                        max_possible_fit = max_possible_mcc - feat_penalty
+                        if max_possible_fit < cutoff - 1e-6 or (fold_idx == 0 and m <= 0.0 and cutoff > 0.40):
+                            self.pruned = True
+                            self.evaluated = True
+                            self.mcc = float(np.mean(mccs))
+                            self.acc = float(np.mean(accs))
+                            self.f1 = float(np.mean(f1s))
+                            self.prec = float(np.mean(precs))
+                            self.recall = float(np.mean(recs))
+                            self.cm = cm_sum.tolist()
+                            self.model = None
+                            self.preds = None
+                            self._fitness = float(self.mcc - feat_penalty)
+                            return self._fitness
+
                 mcc = float(np.mean(mccs))
                 acc = float(np.mean(accs))
                 f1 = float(np.mean(f1s))
@@ -240,7 +296,7 @@ class Individual(BaseIndividual):
             else:
                 X_train, X_test = DATA
                 y_train, y_test = LABELS
-                est = self._instantiate_estimator()
+                est = self._instantiate_estimator(n_train_samples=len(y_train))
                 X_train_sel = X_train[:, self.radiomics]
                 X_test_sel = X_test[:, self.radiomics]
                 est.fit(X_train_sel, y_train)
@@ -268,6 +324,7 @@ class Individual(BaseIndividual):
                 n_classes=inferred_k,
             )
             self._fitness = self._compute_fitness_score(eval_y, eval_p, n_features, n_selected, metrics_dict)
+            self.evaluated = math.isfinite(self._fitness)
             self.mcc = mcc
             self.acc = acc
             self.f1 = f1
@@ -288,7 +345,7 @@ class Individual(BaseIndividual):
         self.ensure_phenotype()
         if int(self.radiomics.sum()) < 1:
             return None
-        est = self._instantiate_estimator()
+        est = self._instantiate_estimator(n_train_samples=len(y_train))
         est.fit(X_train[:, self.radiomics], y_train)
         self.model = est
         if X_eval is not None:
@@ -296,7 +353,9 @@ class Individual(BaseIndividual):
         return est
 
     def _set_failed(self):
-        self._fitness = -1.0
+        self._fitness = float("-inf")
+        self.evaluated = False
+        self.pruned = False
         self.mcc = 0.0
         self.acc = 0.0
         self.f1 = 0.0
